@@ -1,0 +1,96 @@
+import ctypes
+from ctypes import wintypes
+import os
+
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wintypes.UINT)
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x20
+
+
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                ("work", wintypes.RECT), ("flags", wintypes.DWORD),
+                ("device", wintypes.WCHAR*32)]
+
+
+def monitor_pixels(hwnd):
+    handle = user32.MonitorFromWindow(hwnd, 2)
+    info = MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    if not user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+        raise OSError("Unable to identify the physical monitor")
+    r = info.monitor
+    return r.left, r.top, r.right-r.left, r.bottom-r.top
+
+
+def exclude(hwnd):
+    return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))  # WDA_EXCLUDEFROMCAPTURE
+
+
+def raise_overlay(hwnd):
+    # Keep the mark above the source window without switching keyboard focus.
+    return bool(user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x13))
+
+
+def click_through(hwnd, enabled=None):
+    style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    if enabled is None:
+        return bool(style & WS_EX_TRANSPARENT)
+    updated = style | WS_EX_TRANSPARENT if enabled else style & ~WS_EX_TRANSPARENT
+    if updated != style:
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated)
+        # Reapply the window style without moving, sizing, activating or reordering it.
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x37)
+
+
+def foreground():
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return None if pid.value == os.getpid() else int(hwnd)
+
+
+def read_key():
+    import pywintypes
+    import win32cred
+
+    try:
+        item = win32cred.CredRead("Chalk/SubQ", win32cred.CRED_TYPE_GENERIC)
+    except pywintypes.error as exc:
+        if exc.winerror != 1168:
+            raise
+        return os.getenv("SUBQ_API_KEY", "").strip()
+    blob = item["CredentialBlob"]
+    return (blob.decode("utf-16-le") if isinstance(blob, bytes) else blob).rstrip("\0")
+
+
+def save_key(key):
+    import pywintypes
+    import win32cred
+
+    if key:
+        win32cred.CredWrite({"Type": win32cred.CRED_TYPE_GENERIC, "TargetName": "Chalk/SubQ",
+                            "CredentialBlob": key,
+                            "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
+                            "UserName": "Chalk"})
+    else:
+        try:
+            win32cred.CredDelete("Chalk/SubQ", win32cred.CRED_TYPE_GENERIC)
+        except pywintypes.error as exc:
+            if exc.winerror != 1168:
+                raise

@@ -1,0 +1,1093 @@
+from dataclasses import asdict, replace
+import json
+from math import ceil
+from threading import Event, Thread
+from time import monotonic
+from uuid import uuid4
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QTabWidget,
+    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from . import capture, speech, windows
+from .controls import FLOAT_STYLE, Panel
+from .diagnostics import log, log_path
+from .drawing import Canvas, bounds, fit_board_text, text_layout
+from .model import BOARD_SIZE, Object, prepare
+from .teacher import Cancelled, Mock, Savant, check_cancel
+from .timeline import DEFER_DRAWING, Timeline
+
+
+TOP = Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint
+NO_FOCUS = Qt.WindowType.WindowDoesNotAcceptFocus
+STYLE = """
+QWidget { font: 10pt 'Segoe UI'; color: #24333f; }
+QWidget#panel, QDialog { background: #f3f6f7; }
+QPushButton { background: #ffffff; color: #24333f; border: 1px solid #cdd8de;
+    border-radius: 8px; padding: 5px 11px; min-height: 23px; }
+QPushButton:hover { background: #e8f3f0; }
+QPushButton:checked, QPushButton#saveSettings { background: #d8f1e9; border-color: #82b7a8; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: white; border: 1px solid #cfdae0;
+    border-radius: 7px; padding: 5px 8px; min-height: 23px; }
+QLineEdit:focus { border-color: #548d7d; }
+QComboBox::drop-down { border: none; width: 25px; }
+QCheckBox::indicator { background: #ffffff; border: 1px solid #a4b5be; border-radius: 3px;
+    width: 14px; height: 14px; }
+QCheckBox::indicator:checked { background: #418d79; border: 3px solid #c8eee2; }
+QLabel#caption { background: #e2efec; padding: 8px; border-radius: 8px; }
+QLabel#settingsTitle { color: #17262c; font-size: 16pt; font-weight: 650; }
+QLabel#settingsHelp { color: #506473; }
+QLabel#settingsError { color: #902c39; background: #fbecee; padding: 8px; border-radius: 7px; }
+QTabWidget::pane { background: #fff; border: 1px solid #d7e0e4; border-radius: 9px; top: -1px; }
+QTabBar::tab { background: #f3f6f7; color: #526674; padding: 7px 12px; }
+QTabBar::tab:selected { color: #14493b; background: #d8f1e9; border-radius: 7px; }
+"""
+
+
+def button(text, handler=None, checkable=False, tip=""):
+    widget = QPushButton(text)
+    widget.setCheckable(checkable)
+    if handler:
+        widget.clicked.connect(handler)
+    if tip:
+        widget.setToolTip(tip)
+    return widget
+
+
+class Overlay(Canvas):
+    def __init__(self, screen):
+        super().__init__(overlay=True)
+        self.screen_ref = screen
+        self.setWindowFlags(TOP | Qt.WindowType.FramelessWindowHint | NO_FOCUS)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.setGeometry(screen.geometry())
+        self.show()
+        self.lower()
+        self.excluded = windows.exclude(int(self.winId()))
+        self.configure("", initial=True)
+        screen.geometryChanged.connect(self.setGeometry)
+
+    def configure(self, tool, initial=False):
+        if not initial and self.tool == tool:
+            return
+        self.drag.clear()
+        self.tool = tool
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not tool)
+        windows.click_through(int(self.winId()), not tool)
+        self.update()
+
+    def pixel_rect(self):
+        return windows.monitor_pixels(int(self.winId()))
+
+
+class Board(QWidget):
+    def __init__(self, owner):
+        super().__init__(None, TOP | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
+        self.owner = owner
+        self.setObjectName("panel")
+        self.setWindowTitle("Chalk Whiteboard")
+        self.resize(890, 655)
+        self.setMinimumSize(510, 320)
+        self.canvas = Canvas()
+        self.canvas.on_edit = owner.save_board
+        root = QVBoxLayout(self)
+        tools = QHBoxLayout()
+        root.addLayout(tools)
+        self.tools = {}
+        for label, key in (("Pen", "pen"), ("Highlight", "highlight"), ("Move", "move"), ("Erase", "erase")):
+            self.tools[key] = button(label, lambda checked, key=key: self.choose(key), True)
+            tools.addWidget(self.tools[key])
+        self.choose("pen")
+        tools.addStretch()
+        for label, slot in (("Undo", self.canvas.scene.undo), ("Redo", self.canvas.scene.redo),
+                            ("Clear", self.canvas.scene.clear)):
+            tools.addWidget(button(label, lambda _=False, slot=slot: self.change(slot)))
+        self.full = button("Full screen", self.toggle_full)
+        tools.addWidget(self.full)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.canvas)
+        self.scroll.viewport().installEventFilter(self)
+        root.addWidget(self.scroll, 1)
+        self.caption = QLabel()
+        self.caption.setObjectName("caption")
+        self.caption.setWordWrap(True)
+        self.caption.setTextFormat(Qt.TextFormat.PlainText)
+        self.caption.setFixedHeight(54)
+        policy = self.caption.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.caption.setSizePolicy(policy)
+        self.caption.hide()
+        root.addWidget(self.caption)
+        self.refresh_extent()
+
+    def eventFilter(self, obj, event):
+        if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self.refresh_extent()
+        return super().eventFilter(obj, event)
+
+    def refresh_extent(self):
+        width, height = BOARD_SIZE
+        bottom = max((obj.rect[1]+obj.rect[3]+12 for obj in self.canvas.scene.objects.values()), default=0)
+        for obj, _ in self.canvas.preview.values():
+            bottom = max(bottom, obj.rect[1]+obj.rect[3]+12)
+        self.canvas.logical_height = max(height, ceil(bottom/height)*height)
+        self.canvas.setMinimumHeight(ceil(self.canvas.logical_height*self.scroll.viewport().width()/width))
+
+    def reveal(self, obj):
+        self.refresh_extent()
+        if obj.ends:
+            return
+        top = int(obj.rect[1]*self.canvas.viewport()[2])
+        bar = self.scroll.verticalScrollBar()
+        if not bar.value() <= top < bar.value()+self.scroll.viewport().height()-44:
+            QTimer.singleShot(0, lambda: bar.setValue(max(0, top-24)))
+
+    def choose(self, key):
+        self.canvas.tool = key
+        for name, widget in self.tools.items():
+            widget.setChecked(name == key)
+
+    def change(self, operation):
+        operation()
+        self.canvas.update()
+        self.owner.save_board()
+
+    def toggle_full(self):
+        self.present("whiteboard" if self.isFullScreen() else "fullscreen")
+
+    def present(self, mode, passive=False):
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, passive)
+        if mode == "fullscreen":
+            self.showFullScreen()
+        elif not self.isVisible() or self.isMinimized() or self.isFullScreen():
+            self.showNormal()
+        self.full.setText("Exit full screen" if self.isFullScreen() else "Full screen")
+        self.excluded = windows.exclude(int(self.winId()))
+        self.raise_()
+        self.owner.panel.raise_()
+        if not passive:
+            self.activateWindow()
+
+    def closeEvent(self, event):
+        self.hide()
+        event.ignore()
+
+
+class Settings(QDialog):
+    def __init__(self, owner, installed):
+        super().__init__(owner.panel, TOP)
+        self.owner = owner
+        self.setWindowTitle("Chalk Settings")
+        self.setMinimumWidth(450)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+        title = QLabel("Chalk settings")
+        title.setObjectName("settingsTitle")
+        root.addWidget(title)
+        tabs = self.tabs = QTabWidget()
+        root.addWidget(tabs)
+        form = self.tab(tabs, "AI provider")
+        self.provider = QComboBox()
+        self.provider.addItem("Mock (offline)", "mock")
+        self.provider.addItem("SubQ Savant", "subq")
+        self.provider.setCurrentIndex(self.provider.findData(owner.provider))
+        form.addRow("Provider", self.provider)
+        self.key = QLineEdit()
+        self.key.setAccessibleName("SubQ API key")
+        self.key.setMaxLength(1024)
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.original_key = owner.key
+        self.key.setText(self.original_key)
+        self.key.setPlaceholderText("Paste your SubQ API key")
+        self.key.textEdited.connect(lambda value: self.provider.setCurrentIndex(
+            self.provider.findData("subq")) if value.strip() else None)
+        key_row = QHBoxLayout()
+        key_row.addWidget(self.key, 1)
+        reveal = button("Show", checkable=True)
+        reveal.setAutoDefault(False)
+        reveal.toggled.connect(lambda visible: self.show_key(reveal, visible))
+        key_row.addWidget(reveal)
+        form.addRow("SubQ API key", key_row)
+        key_status = QLabel("A SubQ key is configured." if owner.key else
+                            "Keys are saved in Windows Credential Manager.")
+        key_status.setObjectName("settingsHelp")
+        form.addRow("", key_status)
+        self.remove = QCheckBox("Remove saved key")
+        self.remove.toggled.connect(lambda remove: self.key.setEnabled(not remove))
+        self.remove.toggled.connect(lambda remove: reveal.setEnabled(not remove))
+        self.remove.toggled.connect(lambda remove: reveal.setChecked(False) if remove else None)
+        form.addRow(self.remove)
+        notice = QLabel("SubQ receives the selected monitor screenshot when you ask a question or request a crop.")
+        notice.setObjectName("settingsHelp")
+        notice.setWordWrap(True)
+        form.addRow(notice)
+        self.error = QLabel()
+        self.error.setObjectName("settingsError")
+        self.error.setTextFormat(Qt.TextFormat.PlainText)
+        self.error.setWordWrap(True)
+        form.addRow(self.error)
+        self.error.hide()
+        form = self.tab(tabs, "Voice")
+        self.voices = QComboBox()
+        self.voices.addItem("Windows default", "")
+        for key, label in installed:
+            self.voices.addItem(label, key)
+        self.voices.setCurrentIndex(max(0, self.voices.findData(owner.voice_id)))
+        form.addRow("SAPI voice", self.voices)
+        self.rate = self.spin(form, "Voice speed", owner.rate, -10, 10)
+        self.volume = self.spin(form, "Volume", owner.volume, 0, 100)
+        self.ocr = QLineEdit(owner.language)
+        self.ocr.setPlaceholderText("Windows display languages")
+        form = self.tab(tabs, "Screen & ink")
+        form.addRow("OCR language", self.ocr)
+        self.pen_width = self.spin(form, "Pen width", owner.pen_width, 1, 20)
+        self.highlight_width = self.spin(form, "Highlighter width", owner.highlight_width, 5, 40)
+        self.pen_opacity = self.opacity(form, "Pen opacity", owner.pen_opacity)
+        self.highlight_opacity = self.opacity(form, "Highlighter opacity", owner.highlight_opacity)
+        self.colors = {"Pen color": owner.pen_color, "Highlighter color": owner.highlight_color}
+        for label in self.colors:
+            color = button(self.colors[label])
+            color.clicked.connect(lambda _=False, label=label, color=color: self.pick(label, color))
+            form.addRow(label, color)
+        form = self.tab(tabs, "Diagnostics")
+        help_text = QLabel("Chalk writes local logs automatically. Logs contain error codes and request "
+                           "timing. The connection test sends a fixed test message using the saved key, if set.")
+        help_text.setObjectName("settingsHelp")
+        help_text.setWordWrap(True)
+        form.addRow(help_text)
+        self.connection = button("Test SubQ connection", self.test_subq)
+        self.connection.setAutoDefault(False)
+        form.addRow(self.connection)
+        open_logs = button("Open log folder", self.open_logs)
+        open_logs.setAutoDefault(False)
+        form.addRow(open_logs)
+        self.diagnostic_result = QLabel()
+        self.diagnostic_result.setWordWrap(True)
+        self.diagnostic_result.setTextFormat(Qt.TextFormat.PlainText)
+        form.addRow(self.diagnostic_result)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        quit_button = buttons.addButton("Quit Chalk", QDialogButtonBox.ButtonRole.DestructiveRole)
+        quit_button.clicked.connect(QApplication.instance().quit)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setObjectName("saveSettings")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def tab(self, tabs, label):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(13, 14, 13, 14)
+        form.setSpacing(9)
+        tabs.addTab(page, label)
+        return form
+
+    def accept(self):
+        key = self.key.text().strip()
+        self.error.hide()
+        if self.remove.isChecked() or (key and key != self.original_key):
+            if key and not self.remove.isChecked() and any(not 33 <= ord(char) <= 126 for char in key):
+                self.tabs.setCurrentIndex(0)
+                self.error.setText("Paste the API key without spaces or line breaks.")
+                self.error.show()
+                self.key.setFocus()
+                return
+            try:
+                windows.save_key("" if self.remove.isChecked() else key)
+                self.owner.key = windows.read_key()
+                log.info("credential change removed=%s configured=%s",
+                         self.remove.isChecked(), bool(self.owner.key))
+            except Exception as exc:
+                code = getattr(exc, "winerror", None)
+                log.warning("credential change_failed type=%s winerror=%s", type(exc).__name__, code)
+                self.tabs.setCurrentIndex(0)
+                self.error.setText(f"Windows Credential Manager returned error {code}."
+                                   if code is not None else "Windows could not save the credential.")
+                self.error.show()
+                self.key.setFocus()
+                return
+        super().accept()
+
+    def show_key(self, reveal, visible):
+        self.key.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        reveal.setText("Hide" if visible else "Show")
+
+    def open_logs(self):
+        path = log_path()
+        if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
+            self.diagnostic_result.setText("The local log folder could not be opened.")
+
+    def test_subq(self):
+        self.connection.setEnabled(False)
+        self.diagnostic_result.setText("Checking the SubQ connection…")
+
+        def done(message):
+            self.connection.setEnabled(True)
+            self.diagnostic_result.setText(message)
+
+        self.owner.worker(Savant(self.owner.key).test_connection, done,
+                          lambda exc: done(str(exc) if isinstance(exc, ValueError)
+                                           else "The connection test could not run. See the local log."))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        windows.exclude(int(self.winId()))
+
+    def pick(self, label, widget):
+        color = QColorDialog.getColor(QColor(self.colors[label]), self, label,
+                                      QColorDialog.ColorDialogOption.DontUseNativeDialog)
+        if color.isValid():
+            widget.setText(color.name())
+            self.colors[label] = color.name()
+
+    def spin(self, form, label, value, lower, upper):
+        widget = QSpinBox()
+        widget.setRange(lower, upper)
+        widget.setValue(value)
+        form.addRow(label, widget)
+        return widget
+
+    def opacity(self, form, label, value):
+        widget = QDoubleSpinBox()
+        widget.setRange(.1, 1)
+        widget.setSingleStep(.05)
+        widget.setValue(value)
+        form.addRow(label, widget)
+        return widget
+
+
+class Tutor(QObject):
+    dispatch = Signal(object)
+
+    def __init__(self, app, diagnostic=False, provider=None, settings=None):
+        super().__init__()
+        self.app = app
+        self.dispatch.connect(self.call_gui)
+        app.setStyleSheet(STYLE + FLOAT_STYLE)
+        self.settings = (settings if settings is not None else
+                         QSettings("Chalk", "Diagnostics" if diagnostic else "Chalk"))
+        self.provider = provider or self.settings.value("provider", "mock")
+        try:
+            self.key = windows.read_key()
+        except Exception as exc:
+            self.key = ""
+            log.warning("credential read_failed type=%s winerror=%s",
+                        type(exc).__name__, getattr(exc, "winerror", None))
+        log.info("provider initialized provider=%s key_configured=%s",
+                 "subq" if self.provider == "subq" else "mock", bool(self.key))
+        self.voice_id = self.settings.value("voice", "")
+        self.rate = self.settings.value("rate", 0, int)
+        self.volume = self.settings.value("volume", 100, int)
+        self.language = self.settings.value("ocr", "")
+        self.pen_color = self.settings.value("pen_color", "#237edb")
+        self.highlight_color = self.settings.value("highlight_color", "#f4c52b")
+        self.pen_width = self.settings.value("pen_width", 3, int)
+        self.highlight_width = self.settings.value("highlight_width", 15, int)
+        self.pen_opacity = self.settings.value("pen_opacity", 1., float)
+        self.highlight_opacity = self.settings.value("highlight_opacity", .38, float)
+        self.external = windows.foreground()
+        self.overlays = {}
+        self.anchor_overlay = None
+        self.ink_foreground = {}
+        self.samples = {}
+        self.ink_baseline = {}
+        self.sources = {}
+        self.watching = False
+        self.capture_pending = False
+        self.queued_question = ""
+        self.turn_image = None
+        self.board_origin = None
+        self.board_aliases = {}
+        self.visual_notice = ""
+        self.teaching_error = ""
+        self.drawings_completed = 0
+        self.submitted_at = None
+        self.ocr_status = ""
+        self.frames = {}
+        self.completed = []
+        self.history = self.load_json("history", [])
+        self.cancel = Event()
+        self.released = Event()
+        self.listen_job = None
+        self.panel = Panel(self, diagnostic, TOP)
+        self.board = Board(self)
+        for entry in self.load_json("board", []):
+            # JSON arrays restore tuple-valued vector fields used by the renderer.
+            try:
+                for field in ("rect", "points", "cells", "ends", "areas", "line_direction"):
+                    if field in entry:
+                        entry[field] = tuple(tuple(x) if isinstance(x, list) else x for x in entry[field])
+                obj = fit_board_text(Object(**entry))
+                self.board.canvas.scene.objects[obj.id] = obj
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.board.refresh_extent()
+        for screen in app.screens():
+            self.add_screen(screen)
+        app.screenAdded.connect(self.add_screen)
+        app.screenRemoved.connect(self.remove_screen)
+        self.apply_ink(self.board.canvas)
+        self.timeline = Timeline(self.play, self.begin_action, self.update_action, self.finish_action,
+                                 self.caption, self.record, self.idle,
+                                 unresolved=lambda action: self.skip_visual(action, "missing_terminal_object"))
+        self.timer = QTimer(self)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self.timeline.tick)
+        self.timer.start()
+        self.watch_timer = QTimer(self)
+        self.watch_timer.setInterval(260)
+        self.watch_timer.timeout.connect(self.watch)
+        self.watch_timer.start()
+        app.aboutToQuit.connect(self.stop)
+        self.panel.source.setText(self.source_name())
+        area = app.primaryScreen().availableGeometry()
+        self.panel.place_fab(QPoint(area.right()-77, area.bottom()-77))
+        self.panel.show()
+
+    def call_gui(self, callback):
+        callback()
+
+    def worker(self, task, success, fail):
+        def run():
+            try:
+                result = task()
+            except Cancelled:
+                return
+            except Exception as exc:
+                self.dispatch.emit(lambda exc=exc: fail(exc))
+            else:
+                self.dispatch.emit(lambda: success(result))
+        Thread(target=run, daemon=True).start()
+
+    def source_name(self):
+        return "Offline mock" if self.provider == "mock" else "SubQ Savant"
+
+    def load_json(self, key, default):
+        try:
+            value = json.loads(self.settings.value(key, "null"))
+            return value if isinstance(value, type(default)) else default
+        except (ValueError, TypeError):
+            return default
+
+    def save_board(self):
+        self.board.refresh_extent()
+        self.settings.setValue("board", json.dumps(list(map(asdict, self.board.canvas.scene.objects.values()))))
+
+    def add_screen(self, screen):
+        overlay = self.overlays[screen] = Overlay(screen)
+        overlay.on_edit = lambda: self.ink_edited(overlay)
+        self.apply_ink(overlay)
+
+    def remove_screen(self, screen):
+        overlay = self.overlays.pop(screen, None)
+        if overlay:
+            if self.anchor_overlay is overlay:
+                self.anchor_overlay = None
+            self.invalidate(overlay)
+            overlay.hide()
+            overlay.deleteLater()
+
+    def apply_ink(self, canvas):
+        canvas.ink_color, canvas.highlight_color = self.pen_color, self.highlight_color
+        canvas.ink_width, canvas.highlight_width = self.pen_width, self.highlight_width
+        canvas.ink_opacity, canvas.highlight_opacity = self.pen_opacity, self.highlight_opacity
+
+    def ink_edited(self, overlay):
+        self.anchor_overlay = overlay
+        self.ink_foreground[overlay] = self.external
+        if overlay in self.samples:
+            self.ink_baseline[overlay] = self.samples[overlay]
+
+    def set_tool(self, tool):
+        for overlay in self.overlays.values():
+            overlay.configure(tool)
+        for key, widget in self.panel.tool_buttons.items():
+            widget.setChecked(key == tool)
+        self.panel.raise_()
+
+    def current_overlay(self):
+        if self.anchor_overlay:
+            return self.anchor_overlay
+        hwnd = windows.foreground() or self.external
+        if hwnd:
+            pixels = windows.monitor_pixels(hwnd)
+            for overlay in self.overlays.values():
+                if overlay.pixel_rect() == pixels:
+                    return overlay
+        screen = self.app.screenAt(self.panel.anchor+QPoint(30, 30)) or self.app.primaryScreen()
+        return self.overlays[screen]
+
+    def edit_overlay(self, method):
+        overlay = self.current_overlay()
+        getattr(overlay.scene, method)()
+        if method == "clear":
+            overlay.selection = None
+        overlay.update()
+
+    def open_board(self):
+        self.board.present("whiteboard")
+
+    def open_settings(self):
+        def edit(installed):
+            dialog = Settings(self, installed)
+            if not dialog.exec():
+                return
+            self.provider = dialog.provider.currentData()
+            self.voice_id = dialog.voices.currentData()
+            self.rate, self.volume = dialog.rate.value(), dialog.volume.value()
+            self.language = dialog.ocr.text().strip()
+            self.pen_width, self.highlight_width = dialog.pen_width.value(), dialog.highlight_width.value()
+            self.pen_opacity = dialog.pen_opacity.value()
+            self.highlight_opacity = dialog.highlight_opacity.value()
+            self.pen_color, self.highlight_color = dialog.colors.values()
+            for canvas in (*self.overlays.values(), self.board.canvas):
+                self.apply_ink(canvas)
+            for key, value in {
+                "provider": self.provider, "voice": self.voice_id, "rate": self.rate, "volume": self.volume,
+                "ocr": self.language, "pen_width": self.pen_width, "highlight_width": self.highlight_width,
+                "pen_opacity": self.pen_opacity, "highlight_opacity": self.highlight_opacity,
+                "pen_color": self.pen_color, "highlight_color": self.highlight_color,
+            }.items():
+                self.settings.setValue(key, value)
+            self.panel.source.setText(self.source_name())
+        self.worker(speech.voices, edit, lambda _: edit([]))
+
+    def listen(self):
+        self.stop()
+        self.panel.set_state("Starting mic…")
+        self.released = Event()
+        self.listen_job = job = Event()
+        released = self.released
+
+        def listening():
+            self.dispatch.emit(lambda: self.panel.set_state("Listening") if self.listen_job is job else None)
+
+        def done(text):
+            if self.listen_job is job:
+                self.listen_job = None
+                if text:
+                    self.panel.question.setText(text)
+                    self.ask_typed()
+                else:
+                    self.panel.set_state("Idle")
+                    self.panel.show_caption("No speech was recognised. Hold the button or type your question.")
+
+        self.worker(lambda: speech.dictation(released, job, listening), done,
+                    lambda exc: self.fail(exc) if self.listen_job is job else None)
+
+    def release_mic(self):
+        self.released.set()
+        if self.listen_job:
+            self.panel.set_state("Transcribing")
+
+    def ask_typed(self):
+        question = self.panel.question.text().strip()
+        if question:
+            self.panel.question.clear()
+            self.ask(question)
+
+    def stop(self):
+        self.cancel.set()
+        self.queued_question = ""
+        if self.listen_job:
+            self.listen_job.set()
+        self.listen_job = None
+        self.timeline.stop()
+        self.turn_image = None
+        self.board_origin = None
+        self.board_aliases.clear()
+        self.visual_notice = ""
+        self.teaching_error = ""
+        self.drawings_completed = 0
+        self.clear_focus()
+        self.frames.clear()
+        self.panel.set_state("Idle")
+
+    def fail(self, error):
+        self.listen_job = None
+        self.turn_image = None
+        self.panel.set_state("Idle")
+        log.warning("tutor operation_failed type=%s", type(error).__name__)
+        detail = str(error) if isinstance(error, (ValueError, RuntimeError, OSError)) else "Invalid response or Windows operation."
+        self.panel.show_caption(detail[:270])
+
+    def context(self, overlay, question, size):
+        width, height = size
+        normal = lambda x, y: [round(1000*x/width, 2), round(1000*y/height, 2)]
+        selection = overlay.selection
+        if selection:
+            a, b = selection
+            selection = [*normal(min(a[0], b[0]), min(a[1], b[1])),
+                         *normal(max(a[0], b[0]), max(a[1], b[1]))]
+        student = []
+        for obj in list(overlay.scene.objects.values())[-36:]:
+            if obj.owner == "student" and overlay.visible(obj):
+                step = max(1, len(obj.points)//45)
+                student.append({"kind": obj.kind, "points": [normal(*p) for p in obj.points[::step]]})
+        cursor = overlay.cursor
+        point = overlay.mapFromGlobal(QCursor.pos())
+        if cursor is None and overlay.rect().contains(point) and not self.panel.contains_global(QCursor.pos()):
+            cursor = point.x(), point.y()
+        board_keys = ("id", "kind", "rect", "rotation", "label", "ends", "owner")
+        return {
+            "question": question, "selection": selection,
+            "history": [{"role": item["role"], "text": item["text"][:480]}
+                        for item in self.history[-8:] if isinstance(item, dict)
+                        and isinstance(item.get("text"), str) and "role" in item],
+            "student_annotations": student, "cursor": normal(*cursor) if cursor else None,
+            "whiteboard": [{key: getattr(o, key) if key != "label" else o.label[:160] for key in board_keys}
+                           for o in list(self.board.canvas.scene.objects.values())[-64:]],
+        }
+
+    def ask(self, question):
+        if self.capture_pending:
+            self.stop()
+            self.queued_question = question
+            self.panel.set_state("Processing")
+            return
+        self.stop()
+        foreground = windows.foreground()
+        if foreground and foreground != self.external:
+            for layer in self.overlays.values():
+                self.invalidate(layer)
+            self.external = foreground
+        overlay = self.current_overlay()
+        self.set_tool("")
+        cancel = self.cancel = Event()
+        if self.provider == "subq" and not self.key:
+            log.warning("tutor request_skipped provider=subq reason=missing_key")
+            self.fail(ValueError("Add a SubQ API key in Settings or use the offline Mock provider."))
+            self.panel.question.setText(question)
+            return
+        provider = Mock() if self.provider == "mock" else Savant(self.key)
+        log.info("tutor request_started provider=%s", "mock" if self.provider == "mock" else "subq")
+        self.submitted_at = monotonic()
+        self.panel.set_state("Processing")
+        self.panel.show_caption("")
+        self.board.caption.clear()
+        source_window = self.external
+        size = overlay.width(), overlay.height()
+        metrics = overlay.screen_ref.name(), size, overlay.pixel_rect()
+        context = self.context(overlay, question, size)
+        self.history.append({"role": "student", "text": question})
+        self.persist_history()
+        language = self.language
+        # Hide unsupported windows instead of changing the opacity of Qt's layered HWND.
+        hidden = []
+        for widget in (self.panel, self.board, *self.overlays.values()):
+            if widget.isVisible() and not getattr(widget, "excluded", False):
+                hidden.append(widget)
+                widget.hide()
+        if not overlay.excluded:
+            log.info("overlay capture using layered-window fallback")
+        context["screen_marks_available"] = True
+        self.capture_pending = True
+
+        def restore():
+            for widget in hidden:
+                if widget in (self.panel, self.board, *self.overlays.values()):
+                    attribute = Qt.WidgetAttribute.WA_ShowWithoutActivating
+                    prior = widget.testAttribute(attribute)
+                    widget.setAttribute(attribute, True)
+                    widget.show()
+                    widget.setAttribute(attribute, prior)
+            self.capture_pending = False
+            if self.queued_question:
+                self.ask(self.queued_question)
+
+        def source_ready(raw):
+            restore()
+            if cancel.is_set() or overlay not in self.overlays.values():
+                return
+            if (windows.foreground() or self.external) != source_window:
+                self.fail(ValueError("The foreground window changed during capture. Ask again on the study screen."))
+                return
+            overlay.capture_epoch += 1
+            self.samples[overlay] = capture.signature(raw)
+            self.turn_image = (overlay, self.samples[overlay], source_window, cancel)
+
+            def teach():
+                start = monotonic()
+                original = capture.analyze(raw, *metrics, language=language)
+                log.info("capture ready width=%d height=%d ocr_available=%s ocr_entries=%d elapsed_ms=%d",
+                         *original.size, original.ocr_status == "available", len(original.frame.ocr),
+                         (monotonic()-start)*1000)
+                self.dispatch.emit(lambda: self.set_ocr_status(original.ocr_status, cancel))
+
+                def crop(region):
+                    check_cancel(cancel)
+                    if hidden:
+                        raise ValueError("Fresh crops require Windows capture exclusion on this desktop")
+                    latest = capture.grab(metrics[2])
+                    if capture.changed(original.fingerprint, capture.signature(latest), region):
+                        raise ValueError("The source changed. Ask again on the new screen.")
+                    return capture.analyze(latest, *metrics, crop=region, language=language)
+
+                if isinstance(provider, Savant):
+                    return provider.teach(context, original, crop, cancel, on_segment=lambda segment, frames:
+                        self.dispatch.emit(lambda: self.stream_segment(segment, frames, cancel)))
+                return provider.teach(context, original, crop, cancel)
+
+            self.worker(teach, lambda result: self.plan_ready(result, cancel),
+                        lambda exc: self.teaching_failed(exc, cancel))
+
+        def failed(exc):
+            restore()
+            if not cancel.is_set():
+                self.fail(exc)
+
+        QTimer.singleShot(50 if hidden else 0, lambda: self.worker(
+            lambda: capture.grab(metrics[2]), source_ready, failed))
+
+    def set_ocr_status(self, status, cancel):
+        if self.cancel is cancel and not cancel.is_set():
+            self.ocr_status = status
+            self.panel.source.setToolTip(status if status != "available" else "")
+
+    def plan_ready(self, result, cancel):
+        if cancel.is_set() or self.cancel is not cancel:
+            return
+        plan, self.frames, rejected = result
+        actions = [action for segment in plan for action in segment.actions]
+        log.info("teaching plan segments=%d captures=%d overlay_actions=%d board_actions=%d rejected_actions=%d",
+                 len(plan), len(self.frames), sum(a.surface == "overlay" for a in actions),
+                 sum(a.surface != "overlay" for a in actions), rejected)
+        if rejected:
+            self.visual_notice = "Chalk couldn’t produce a usable drawing for this explanation."
+        self.panel.set_state("Teaching")
+        if self.timeline.streaming:
+            self.timeline.streaming = False
+        else:
+            self.timeline.start(plan)
+
+    def stream_segment(self, segment, frames, cancel):
+        if cancel.is_set() or self.cancel is not cancel:
+            return
+        self.frames = frames
+        if not self.timeline.streaming:
+            self.panel.set_state("Teaching")
+            self.timeline.start((), streaming=True)
+        self.timeline.append(segment)
+
+    def teaching_failed(self, error, cancel):
+        if cancel.is_set() or self.cancel is not cancel:
+            return
+        if self.timeline.streaming:
+            self.timeline.streaming = False
+            self.teaching_error = str(error) if isinstance(error, ValueError) else "The rest of the lesson did not arrive."
+            log.warning("teaching stream interrupted type=%s", type(error).__name__)
+        else:
+            self.fail(error)
+
+    def play(self, text):
+        return speech.speak(text, self.voice_id, self.rate, self.volume)
+
+    def caption(self, text, warning):
+        if self.submitted_at is not None:
+            log.info("tutor first_visible_step elapsed_ms=%d", 1000*(monotonic()-self.submitted_at))
+            self.submitted_at = None
+        self.panel.show_caption(f"{text}\n{warning}" if warning else text)
+        self.board.caption.setText(text)
+        self.board.caption.show()
+
+    def persist_history(self):
+        self.history = self.history[-60:]
+        self.settings.setValue("history", json.dumps(self.history, ensure_ascii=False))
+
+    def record(self, text, complete):
+        self.clear_focus()
+        self.history.append({"role": "teacher", "text": text, "completed": complete})
+        self.persist_history()
+
+    def idle(self):
+        self.panel.set_state("Idle")
+        self.turn_image = None
+        notice = self.teaching_error or (self.visual_notice if not self.drawings_completed else "")
+        if notice:
+            narration = self.panel.caption.text()
+            self.panel.show_caption(f"{narration}\n{notice}" if narration else notice)
+
+    def clear_focus(self):
+        for overlay in self.overlays.values():
+            if overlay.focus:
+                overlay.focus.clear()
+                overlay.update()
+
+    def skip_visual(self, action, reason, notice="Chalk couldn’t show a visual for this explanation."):
+        log.warning("visual skipped tool=%s surface=%s reason=%s", action.tool, action.surface, reason)
+        self.visual_notice = notice
+
+    def blocked_overlay(self, action, reason, notice=None):
+        if action.tool == "write_code":
+            log.info("visual fallback tool=write_code surface=whiteboard reason=%s", reason)
+            args = {"id": action.args.get("id"), "text": action.args.get("text"),
+                    "bbox": [65, 55, 935, 225]}
+            return self.begin_action(replace(action, surface="whiteboard", args=args))
+        if notice:
+            self.skip_visual(action, reason, notice)
+        else:
+            self.skip_visual(action, reason)
+        return None
+
+    def begin_action(self, action):
+        overlay = action.surface == "overlay"
+        try:
+            if overlay and not self.turn_image:
+                return self.blocked_overlay(action, "source_unavailable",
+                                            "The source screen changed before Chalk could mark it.")
+            canvas = self.turn_image[0] if overlay else self.board.canvas
+            objects = canvas.scene.objects | {key: obj for key, (obj, _) in canvas.preview.items()}
+            original_id = action.args.get("id")
+            if not overlay and isinstance(original_id, str):
+                args = dict(action.args)
+                if action.tool in ("transform", "erase", "animate"):
+                    args["id"] = self.board_aliases.get(original_id, original_id)
+                elif original_id not in self.board_aliases and original_id in objects:
+                    args["id"] = f"b{uuid4().hex}"
+                else:
+                    args["id"] = self.board_aliases.get(original_id, original_id)
+                for key in ("from_id", "to_id"):
+                    if isinstance(args.get(key), str):
+                        args[key] = self.board_aliases.get(args[key], args[key])
+                action = replace(action, args=args)
+            if action.args.get("id") in canvas.preview:
+                raise ValueError("Duplicate drawing identifier in the current segment")
+            if not overlay and action.tool == "connect" and any(
+                    isinstance(action.args.get(key), str) and action.args[key] not in objects
+                    for key in ("from_id", "to_id")):
+                return DEFER_DRAWING
+            obj = prepare(action, objects, self.frames, board_page=self.board_origin or 0)
+            if obj is None:
+                if not overlay:
+                    self.board.present(action.surface, passive=True)
+                    log.info("visual surface_opened surface=%s", action.surface)
+                return None
+            if overlay:
+                _, baseline, foreground, _ = self.turn_image
+                if (canvas.pixel_rect() != self.frames[obj.capture_id].pixels or
+                        (canvas.width(), canvas.height()) != self.frames[obj.capture_id].logical_size or
+                        foreground != (windows.foreground() or self.external)):
+                    return self.blocked_overlay(action, "screen_changed",
+                                                "The source screen changed before Chalk could mark it.")
+                region = self.normal_bounds(canvas, obj)
+                if capture.changed(baseline, self.samples.get(canvas, baseline), region):
+                    return self.blocked_overlay(action, "target_changed",
+                                                "The area changed before Chalk could mark it.")
+                if obj.kind == "code":
+                    _, text_height = text_layout(obj.label, "code", round(obj.rect[2])-24)
+                    if obj.rect[2] < 180 or obj.rect[3] < text_height+20 or not capture.blank_region(baseline, region):
+                        return self.blocked_overlay(action, "insufficient_blank_space")
+                self.sources[obj.capture_id] = (canvas, baseline, foreground)
+                canvas.valid_captures.add(obj.capture_id)
+                canvas.expired_marks.discard((obj.capture_id, obj.id))
+                windows.raise_overlay(int(canvas.winId()))
+                self.panel.raise_()
+            else:
+                obj = fit_board_text(obj)
+                if self.board_origin is None and action.tool not in ("connect", "erase", "animate", "transform"):
+                    height = BOARD_SIZE[1]
+                    last = max((old.rect[1]+old.rect[3] for old in objects.values()), default=0)
+                    page = max(0, ceil(last/height)-1)
+                    rect = bounds(obj, objects).translated(0, page*height)
+                    if last and (last-page*height >= height-65 or any(
+                            not old.ends and rect.intersects(bounds(old, objects).adjusted(-6, -6, 6, 6))
+                            for old in objects.values())):
+                        page += 1
+                    self.board_origin = page
+                    if page:
+                        obj = fit_board_text(prepare(action, objects, self.frames, board_page=page))
+                self.board.present(action.surface, passive=True)
+                if action.tool not in ("erase", "animate", "transform") and isinstance(original_id, str):
+                    self.board_aliases[original_id] = obj.id
+            handle = (canvas, obj, action.tool)
+            if action.tool != "erase":
+                canvas.preview[obj.id] = (objects[obj.id], 1.) if action.tool == "transform" else (obj, 0.)
+            if not overlay and action.tool != "erase":
+                self.board.reveal(obj)
+            canvas.update()
+            return handle
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            known = {
+                "Expected a nonempty ordered rectangle": "invalid_rectangle",
+                "Expected a nonempty ordered line": "invalid_line",
+                "Unknown kind of shape or component": "unknown_shape_or_component",
+                "Duplicate drawing identifier in the current segment": "duplicate_id",
+                "Duplicate drawing identifier": "duplicate_id",
+                "Visual location is too uncertain or too broad": "uncertain_target",
+            }
+            label = known.get(str(exc), f"validation_{type(exc).__name__}")
+            if overlay:
+                return self.blocked_overlay(action, label)
+            self.skip_visual(action, label)
+            return None
+
+    def update_action(self, handle, progress):
+        canvas, obj, tool = handle
+        if canvas in (self.board.canvas, *self.overlays.values()) and tool != "erase" and obj.id in canvas.preview:
+            origin = canvas.scene.objects.get(obj.id)
+            if tool == "transform" and origin:
+                rect = tuple(a+(b-a)*progress for a, b in zip(origin.rect, obj.rect))
+                rotation = origin.rotation + (obj.rotation-origin.rotation)*progress
+                canvas.preview[obj.id] = (replace(obj, rect=rect, rotation=rotation), 1.)
+            else:
+                canvas.preview[obj.id] = (obj, progress)
+            canvas.update()
+
+    def finish_action(self, handle, commit):
+        canvas, obj, tool = handle
+        if canvas not in (self.board.canvas, *self.overlays.values()):
+            return
+        objects = canvas.scene.objects
+        if commit and obj.ends and any(key not in objects and key in canvas.preview for key in obj.ends[::2]):
+            # The wire may finish animating before its newly drawn components finish.
+            self.update_action(handle, 1.)
+            return False
+        canvas.preview.pop(obj.id, None)
+        still_present = tool not in ("transform", "erase", "animate") or obj.id in objects
+        attached = not obj.ends or all(key in objects for key in obj.ends[::2])
+        if commit and canvas.visible(obj) and still_present and attached:
+            if tool == "erase":
+                canvas.scene.remove(obj.id)
+            elif obj.focus:
+                canvas.focus[obj.id] = obj
+            elif tool != "animate":
+                canvas.scene.put(obj)
+            self.completed.append({"tool": tool, "id": obj.id, "capture_id": obj.capture_id})
+            if tool != "erase":
+                self.drawings_completed += 1
+            log.info("visual applied tool=%s surface=%s", tool, "overlay" if canvas.overlay else "whiteboard")
+            if canvas is self.board.canvas:
+                self.save_board()
+        elif commit:
+            self.visual_notice = "The target changed before Chalk could finish drawing."
+            log.warning("visual dropped tool=%s reason=target_changed", tool)
+        canvas.update()
+
+    def normal_bounds(self, canvas, obj):
+        rect = bounds(obj, canvas.scene.objects)
+        points = [rect.topLeft(), rect.bottomRight()]
+        if obj.kind == "arrow":
+            from PySide6.QtCore import QPointF
+            points.extend(QPointF(*point) for point in obj.points)
+        xs = [1000*p.x()/canvas.width() for p in points]
+        ys = [1000*p.y()/canvas.height() for p in points]
+        return (max(0, min(xs)-6), max(0, min(ys)-6),
+                min(1000, max(xs)+6), min(1000, max(ys)+6))
+
+    def invalidate(self, overlay):
+        overlay.capture_epoch += 1
+        self.ink_foreground.pop(overlay, None)
+        self.samples.pop(overlay, None)
+        self.ink_baseline.pop(overlay, None)
+        for key in tuple(overlay.valid_captures):
+            self.sources.pop(key, None)
+        overlay.valid_captures.clear()
+        overlay.expired_marks.clear()
+        overlay.invalidate_ink()
+        if self.anchor_overlay is overlay:
+            self.anchor_overlay = None
+        if self.turn_image and self.turn_image[0] is overlay:
+            self.turn_image = None
+
+    def watch(self):
+        foreground = windows.foreground()
+        if foreground and self.external and foreground != self.external:
+            for overlay in self.overlays.values():
+                self.invalidate(overlay)
+        if foreground:
+            self.external = foreground
+            cursor = QCursor.pos()
+            if not self.panel.contains_global(cursor) and (
+                    not self.board.isVisible() or not self.board.frameGeometry().contains(cursor)):
+                screen = self.app.screenAt(cursor)
+                if screen in self.overlays:
+                    overlay = self.overlays[screen]
+                    local = overlay.mapFromGlobal(cursor)
+                    overlay.cursor = local.x(), local.y()
+        if self.watching or self.capture_pending:
+            return
+        watched = set(self.ink_foreground) | {entry[0] for entry in self.sources.values()}
+        if self.turn_image:
+            watched.add(self.turn_image[0])
+        drawing = {o for o in self.overlays.values() if o.tool}
+        watched.update(drawing)
+        requests = {o: (o.pixel_rect(), o.excluded, o.capture_epoch) for o in watched}
+        if not requests:
+            return
+        self.watching = True
+
+        def sampled(results):
+            self.watching = False
+            for overlay, sample in results.items():
+                if overlay not in self.overlays.values() or requests[overlay][2] != overlay.capture_epoch:
+                    continue
+                self.samples[overlay] = sample
+                if overlay in self.ink_foreground:
+                    base = self.ink_baseline.setdefault(overlay, sample)
+                    if capture.changed(base, sample):
+                        overlay.invalidate_ink()
+                        self.ink_foreground.pop(overlay, None)
+                        self.ink_baseline.pop(overlay, None)
+                        if self.anchor_overlay is overlay:
+                            self.anchor_overlay = None
+                marks = (list(overlay.scene.objects.values()) + list(overlay.focus.values())
+                         + [obj for obj, _ in overlay.preview.values()])
+                for key in tuple(overlay.valid_captures):
+                    _, base, _ = self.sources[key]
+                    active = [obj for obj in marks if obj.capture_id == key and overlay.visible(obj)]
+                    expired = {(key, obj.id) for obj in active
+                               if capture.changed(base, sample, self.normal_bounds(overlay, obj))}
+                    if expired:
+                        overlay.expired_marks.update(expired)
+                        overlay.update()
+                    if not active or len(expired) == len(active):
+                        overlay.valid_captures.discard(key)
+                        self.sources.pop(key, None)
+
+        self.worker(lambda: {o: capture.signature(capture.grab(rect, include_layered=False)
+                                                 if not excluded else capture.grab(rect))
+                             for o, (rect, excluded, _) in requests.items()},
+                    sampled, lambda _: setattr(self, "watching", False))
+
+
+class DiagnosticSheet(QWidget):
+    """An ordinary capturable window with stable text, code and a small circuit."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Chalk diagnostic source")
+        self.resize(960, 560)
+        self.alternate = False
+        layout = QVBoxLayout(self)
+        layout.addStretch()
+        layout.addWidget(button("Change source to test annotation expiry", self.flip))
+
+    def flip(self):
+        self.alternate = not self.alternate
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#f9f8f3" if not self.alternate else "#d9eaf1"))
+        painter.setPen(QPen(QColor("#22323c"), 3))
+        painter.setFont(QFont("Segoe UI", 23))
+        painter.drawText(90, 125, "Screen grounding" if not self.alternate else "A different page")
+        if not self.alternate:
+            painter.setFont(QFont("Segoe UI", 17))
+            painter.drawText(90, 192, "The capacitor stores electrical energy.")
+            painter.setFont(QFont("Consolas", 15))
+            painter.drawText(90, 252, "sample = values[len(values)]")
+            for x, y, x1, y1 in ((420, 355, 528, 355), (528, 320, 528, 390),
+                                 (552, 320, 552, 390), (552, 355, 655, 355)):
+                painter.drawLine(x, y, x1, y1)
+            painter.drawText(520, 420, "C1")
+        painter.end()
