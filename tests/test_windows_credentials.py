@@ -6,6 +6,32 @@ from uuid import uuid4
 
 @skipUnless(sys.platform == "win32", "requires Windows Credential Manager")
 class Credentials(TestCase):
+    def test_gemini_key_storage_is_independent(self):
+        import win32cred
+        from chalk import windows
+
+        suffix = str(uuid4())
+        subq = f"Chalk/Test/SubQ/{suffix}"
+        gemini = f"Chalk/Test/Gemini/{suffix}"
+        stores = {"subq": (subq, "SUBQ_API_KEY"), "gemini": (gemini, "GEMINI_API_KEY")}
+        with (patch.object(windows, "KEY_STORES", stores),
+              patch.dict("os.environ", {"SUBQ_API_KEY": "", "GEMINI_API_KEY": "fixture-env"})):
+            try:
+                windows.save_key("fixture-subq", "subq")
+                windows.save_key("fixture-gemini", "gemini")
+                self.assertEqual(windows.read_key("gemini"), "fixture-gemini")
+                self.assertEqual(windows.read_key(), "fixture-subq")
+                windows.save_key("", "gemini")
+                self.assertEqual(windows.read_key("gemini"), "fixture-env")
+                self.assertEqual(windows.read_key("subq"), "fixture-subq")
+            finally:
+                for target in (subq, gemini):
+                    try:
+                        win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC)
+                    except Exception as exc:
+                        if getattr(exc, "winerror", None) != 1168:
+                            raise
+
     def test_key_roundtrip_and_removal(self):
         import win32cred
         from chalk import windows

@@ -13,16 +13,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 1. Click the round **Chalk** icon to open the tool rail, or drag it out of the way. Use the speech-bubble icon to open the question panel. Each tool has a label on hover.
 2. The default **Mock (offline)** provider checks drawing. Select a region to test an overlay mark, or submit without a selection to test the whiteboard.
-3. For real tutoring, open **Settings → AI provider**, select **SubQ Savant**, enter a key from the [SubQ console](https://console.subq.ai/), and save. The key is stored in Windows Credential Manager and appears masked when you reopen Settings. Use **Show** to reveal it. `SUBQ_API_KEY` is an optional environment fallback when no key is saved.
+3. For real tutoring, open **Settings → AI provider**, select **SubQ Savant** or **Gemini**, enter that provider’s API key, and save. The keys are stored separately in Windows Credential Manager. Use **Show** to reveal the selected key. If a key isn’t saved, Chalk checks `SUBQ_API_KEY` or `GEMINI_API_KEY` for the selected provider. [SubQ console](https://console.subq.ai/) · [Google AI Studio](https://aistudio.google.com/apikey)
 4. Bring the study material to the foreground. Use **Pen** to circle something or **Region** to select it, then ask your question. Click the active tool again to return input to the underlying application. Asking also turns off drawing mode.
 5. For speech input, hold the round microphone button, wait for the blue listening ring, speak, pause briefly, and release. If no local recognizer is available, Chalk displays the reason and typed questions remain available.
 6. **Stop** cancels narration and unfinished drawing. Open **Whiteboard** to return to earlier work and scroll through it. Chalk adds space below when a lesson fills the board. Its toolbar supports moving objects, erasing, undo, redo, clearing, and full screen.
 
-Chalk captures the source monitor on request. With SubQ enabled, it sends the screenshot, OCR, relevant ink and selection, board inventory, and recent conversation to SubQ, with one optional crop for finer detail. Local screen comparisons detect content changes. Screenshots stay in memory unless you explicitly save one through a diagnostic. Board objects and recent conversation are saved under the current Windows user with Qt settings.
+Chalk captures the source monitor on request. The selected online provider receives the screenshot, OCR, relevant ink and selection, board inventory, and recent conversation. SubQ can request one additional crop for finer detail. Local screen comparisons detect content changes. Screenshots stay in memory unless you explicitly save one through a diagnostic. Board objects and recent conversation are saved under the current Windows user with Qt settings.
 
-## SubQ integration
+## AI providers
 
 Chalk uses the official Chat Completions endpoint `https://api.subq.ai/v1/chat/completions` and the pinned model `subq-savant-1.4`. The model chooses the explanation and drawing surface. Chalk shows the first caption as soon as a complete step arrives, then plays it with its drawings. If the initial stream has produced no step after seven seconds, Chalk starts one backup request and uses the first stream that produces a lesson. A first-step attempt ends after 30 seconds. SubQ generation time can vary. If the stream stops after teaching has begun, Chalk preserves the delivered steps and reports the interruption. [Chat Completions and images](https://docs.subq.ai/endpoints/chat-completions-api/)
+
+Gemini uses `gemini-4-hydrogen` through Google’s OpenAI-compatible API. It streams the same structured lesson format for narration, screen annotations, and whiteboard actions. Gemini uses the supplied screenshot and OCR in one request at a time. Live inspection crops and parallel backup requests are available on SubQ. [Gemini API compatibility](https://ai.google.dev/gemini-api/docs/openai)
 
 Screen targets use OCR IDs or validated image-relative boxes. During a line-by-line walkthrough, the current line stays highlighted for its spoken step. Marks expire individually when their target changes, or together when the foreground application changes. New code uses a monospaced block with its indentation preserved. On-screen code needs a sufficiently large blank region. Chalk opens the scrollable whiteboard when the screen has insufficient space. Whiteboard connections wait for named terminals to appear and route around component bodies where space permits.
 
@@ -32,10 +34,11 @@ Speech uses SAPI's asynchronous playback and completion signal. Vector actions s
 
 Chalk writes rotating local logs to `%LOCALAPPDATA%\Chalk\logs\chalk.log` from launch. Logs include request timing, SubQ completion reasons and token counts, the number of overlay and whiteboard actions, and reasons a drawing was skipped. They exclude keys, questions, transcripts, screenshots, OCR text, response bodies, and model reasoning text. Use **Settings → Diagnostics → Open log folder** to find them.
 
-**Test SubQ connection** sends a small fixed request without study content. In Settings it uses the saved key if one is configured. The CLI connection check is unauthenticated by default. Add `--provider subq` to the CLI check to use the saved key.
+**Test provider connection** sends a small fixed request without study content, using the API key entered for the selected provider. The CLI connection check defaults to an unauthenticated SubQ probe. Add `--provider subq` or `--provider gemini` to check that provider with its configured key.
 
 ```powershell
 .\launch.cmd --diagnose connection
+.\launch.cmd --diagnose connection --provider gemini
 .\launch.cmd --diagnose ui
 .\launch.cmd --diagnose screen --output chalk-screen.png
 .\launch.cmd --diagnose ai --image chalk-screen.png --question 'Highlight the capacitor sentence.'
@@ -52,7 +55,7 @@ $env:CHALK_TEST_DESKTOP = '1'
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-For an authenticated visual smoke test, use `--diagnose ai --provider subq --image <fixture.png>` with an image of your choice. Try the desktop app on a PDF, a paused video, and a code editor. Confirm the requested text or component is the one marked. Test microphone input, interruption, scrolling, and switching apps.
+For an authenticated visual smoke test, use `--diagnose ai --provider gemini --image <fixture.png>` (or select `subq`) with an image of your choice. Try the desktop app on a PDF, a paused video, and a code editor. Confirm the requested text or component is the one marked. Test microphone input, interruption, scrolling, and switching apps.
 
 ## MVP limits
 

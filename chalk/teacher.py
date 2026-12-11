@@ -41,7 +41,9 @@ API_ERROR_CODES = frozenset({
     "insufficient_credits", "model_not_allowed", "org_suspended", "model_not_found",
     "rate_limit_exceeded", "model_backend_unavailable", "model_backend_error",
     "upstream_error", "model_backend_timeout", "model_rejected_request", "model_overloaded",
-    "context_length_exceeded", "authorization_failed",
+    "context_length_exceeded", "authorization_failed", "API_KEY_INVALID",
+    "INVALID_ARGUMENT", "PERMISSION_DENIED", "FAILED_PRECONDITION",
+    "UNAUTHENTICATED", "RESOURCE_EXHAUSTED", "UNAVAILABLE",
 })
 SYSTEM = """You are Chalk, a concise private tutor. The student sees your screen marks
 and whiteboard as you speak. Decide from the request and actual study material whether a
@@ -161,17 +163,23 @@ def image_parts(image):
     ]
 
 
-class SubQHTTPError(ValueError):
-    def __init__(self, status, ref):
+class ProviderHTTPError(ValueError):
+    def __init__(self, status, ref, service="SubQ", code="-"):
         self.status = status
-        detail = HTTP_DETAILS.get(status, "SubQ returned an unexpected HTTP response")
-        super().__init__(f"{detail} (HTTP {status}, ref {ref}).")
+        detail = (HTTP_DETAILS[401] if code == "API_KEY_INVALID" else
+                  HTTP_DETAILS.get(status, "SubQ returned an unexpected HTTP response"))
+        super().__init__(f"{detail.replace('SubQ', service)} (HTTP {status}, ref {ref}).")
 
 
-class SubQNetworkError(ValueError):
+class ProviderNetworkError(ValueError):
     def __init__(self, message, retryable):
         super().__init__(message)
         self.retryable = retryable
+
+
+# Keep the existing diagnostic exception names available to SubQ callers.
+SubQHTTPError = ProviderHTTPError
+SubQNetworkError = ProviderNetworkError
 
 
 class PlanStream:
@@ -220,7 +228,7 @@ class PlanStream:
             self.cursor = end
 
 
-def read_completion_stream(response, on_content, cancel, ref):
+def read_completion_stream(response, on_content, cancel, ref, service="SubQ"):
     content, calls, finish, usage = [], {}, None, {}
     count = 0
     while True:
@@ -230,7 +238,7 @@ def read_completion_stream(response, on_content, cancel, ref):
             break
         count += len(raw)
         if count > 3_000_000:
-            raise ValueError("The SubQ teaching response exceeded Chalk’s size limit.")
+            raise ValueError(f"The {service} teaching response exceeded Chalk’s size limit.")
         if not raw.startswith(b"data:"):
             continue
         data = raw[5:].strip()
@@ -238,7 +246,7 @@ def read_completion_stream(response, on_content, cancel, ref):
             break
         chunk = json.loads(data)
         if chunk.get("error"):
-            raise ValueError(f"SubQ interrupted the teaching stream (ref {ref}).")
+            raise ValueError(f"{service} interrupted the teaching stream (ref {ref}).")
         usage = chunk.get("usage") or usage
         for choice in chunk.get("choices", []):
             finish = choice.get("finish_reason") or finish
@@ -254,34 +262,34 @@ def read_completion_stream(response, on_content, cancel, ref):
                     if field in item["function"]:
                         item["function"][field] += value or ""
     if finish is None:
-        raise SubQNetworkError(f"The SubQ stream ended early (ref {ref}).", retryable=True)
+        raise ProviderNetworkError(f"The {service} stream ended early (ref {ref}).", retryable=True)
     return {"choices": [{"finish_reason": finish, "message": {
         "content": "".join(content) or None, "tool_calls": list(calls.values())}}], "usage": usage}
 
 
-def network_failure(reason, proxy_configured):
+def network_failure(reason, proxy_configured, service="SubQ"):
     if isinstance(reason, ssl.SSLCertVerificationError):
         return "tls_certificate", "The Windows/Python TLS certificate check failed"
     if isinstance(reason, ssl.SSLError):
-        return "tls", "A secure connection to SubQ could not be established"
+        return "tls", f"A secure connection to {service} could not be established"
     if isinstance(reason, socket.gaierror):
-        return "dns", "The network could not look up SubQ's address"
+        return "dns", f"The network could not look up {service}'s address"
     if isinstance(reason, TimeoutError):
-        return "timeout", "SubQ did not respond before the connection or read timeout"
+        return "timeout", f"{service} did not respond before the connection or read timeout"
     if "Tunnel connection failed" in str(reason):
-        return "proxy_tunnel", "The network proxy refused the connection to SubQ"
+        return "proxy_tunnel", f"The network proxy refused the connection to {service}"
     if isinstance(reason, ConnectionRefusedError):
-        return "refused", "The connection to SubQ was refused"
+        return "refused", f"The connection to {service} was refused"
     if isinstance(reason, (ConnectionError, OSError)) and getattr(reason, "winerror", None) == 10013:
         return "socket_access_denied", "Windows or the current environment blocked the network connection"
     if isinstance(reason, ConnectionError):
-        return "connection_lost", "The connection to SubQ closed unexpectedly"
+        return "connection_lost", f"The connection to {service} closed unexpectedly"
     if proxy_configured:
-        return "network_or_proxy", "Could not reach SubQ through the configured network or proxy"
-    return "network", "Could not reach SubQ"
+        return "network_or_proxy", f"Could not reach {service} through the configured network or proxy"
+    return "network", f"Could not reach {service}"
 
 
-def log_completion(response, ref):
+def log_completion(response, ref, provider="subq"):
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return
@@ -297,7 +305,7 @@ def log_completion(response, ref):
         value = data.get(key)
         return value if type(value) is int and value >= 0 else "-"
 
-    log.info("subq completion ref=%s finish_reason=%s prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s",
+    log.info(f"{provider} completion ref=%s finish_reason=%s prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s",
              ref, reason, count(usage, "prompt_tokens"), count(usage, "completion_tokens"),
              count(details, "reasoning_tokens"))
 
@@ -314,8 +322,12 @@ def decode_plan(message):
     return parse_plan(plan)
 
 
-class Savant:
-    name = "SubQ Savant"
+class ChatTutor:
+    supports_inspection = False
+    backup_enabled = False
+    connection_tokens = 256
+    anonymous_statuses = (401,)
+    connection_requires_key = False
 
     def __init__(self, key, transport=None):
         self.key = key
@@ -325,7 +337,7 @@ class Savant:
         return self._request(payload, "teach", 75)
 
     def _first_stream(self, payload, cancel, emit, allow_backup=True):
-        """Use a single backup when SubQ streams reasoning without a teaching step."""
+        """Optionally race slow reasoning against a single backup request."""
         events = Queue()
         lanes = {}
         failures = {}
@@ -344,7 +356,7 @@ class Savant:
                 except (ValueError, Cancelled) as exc:
                     events.put((index, "error", exc))
                 except Exception:
-                    events.put((index, "error", ValueError("SubQ returned an unreadable teaching stream.")))
+                    events.put((index, "error", ValueError(f"{self.service} returned an unreadable teaching stream.")))
 
             Thread(target=work, daemon=True).start()
 
@@ -354,7 +366,7 @@ class Savant:
                 check_cancel(cancel)
                 elapsed = monotonic()-started
                 if winner is None and elapsed >= FIRST_STEP_DEADLINE:
-                    raise SubQNetworkError("SubQ did not produce a teaching step within 30 seconds.",
+                    raise ProviderNetworkError(f"{self.service} did not produce a teaching step within 30 seconds.",
                                            retryable=False)
                 if allow_backup and winner is None and 1 not in lanes and elapsed >= HEDGE_DELAY:
                     backup = {**payload, "messages": [*payload["messages"], {
@@ -362,7 +374,7 @@ class Savant:
                         "Keep the explanation concise and use the supplied source directly."}]}
                     backup.pop("tools", None)
                     launch(1, backup)
-                    log.info("subq backup started after first-step delay")
+                    log.info(f"{self.provider} backup started after first-step delay")
                 try:
                     index, kind, value = events.get(timeout=.1)
                 except Empty:
@@ -377,7 +389,7 @@ class Savant:
                 if kind == "done" and winner is None and len(lanes) == 2:
                     choices = value.get("choices") or []
                     if choices and choices[0].get("finish_reason") == "length":
-                        failures[index] = ValueError("SubQ hit its output limit without a teaching step.")
+                        failures[index] = ValueError(f"{self.service} hit its output limit without a teaching step.")
                         if len(failures) < len(lanes):
                             continue
                 if winner is None:
@@ -385,7 +397,7 @@ class Savant:
                     for other, token in lanes.items():
                         if other != index:
                             token.stop.set()
-                    log.info("subq first stream selected backup=%s elapsed_ms=%d",
+                    log.info(f"{self.provider} first stream selected backup=%s elapsed_ms=%d",
                              bool(index), (monotonic()-started)*1000)
                 if kind == "done":
                     return value
@@ -395,15 +407,17 @@ class Savant:
                 token.stop.set()
 
     def test_connection(self):
-        payload = {"model": MODEL, "messages": [{"role": "user", "content": "Reply OK."}],
-                   "reasoning_effort": "low", "max_tokens": 32}
+        if not self.key and self.connection_requires_key:
+            raise ValueError(f"Enter a {self.service} API key to test the connection.")
+        payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
+                   "reasoning_effort": "low", "max_tokens": self.connection_tokens}
         try:
             self._request(payload, "connection_test", 20)
-        except SubQHTTPError as exc:
-            if self.key or exc.status != 401:
+        except ProviderHTTPError as exc:
+            if self.key or exc.status not in self.anonymous_statuses:
                 raise
-        return ("SubQ is reachable and accepted the saved key." if self.key else
-                "SubQ is reachable. Save a key to check authentication.")
+        return (f"{self.service} is reachable and accepted the configured key." if self.key else
+                f"{self.service} is reachable. Save a key to check authentication.")
 
     def _request(self, payload, purpose, timeout, on_content=None, cancel=None):
         ref = uuid4().hex[:8]
@@ -413,58 +427,62 @@ class Savant:
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         data = json.dumps(payload).encode("utf-8")
-        request = Request(ENDPOINT, data=data, headers=headers, method="POST")
+        request = Request(self.endpoint, data=data, headers=headers, method="POST")
         proxy_configured = bool(getproxies().get("https"))
-        log.info("subq request ref=%s purpose=%s bytes=%d authenticated=%s https_proxy=%s timeout_s=%d",
+        log.info(f"{self.provider} request ref=%s purpose=%s bytes=%d authenticated=%s https_proxy=%s timeout_s=%d",
                  ref, purpose, len(data), bool(self.key), proxy_configured, timeout)
         try:
             with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
                 if on_content and "text/event-stream" in response.headers.get("Content-Type", ""):
-                    log.info("subq stream opened ref=%s http=%d elapsed_ms=%d",
+                    log.info(f"{self.provider} stream opened ref=%s http=%d elapsed_ms=%d",
                              ref, response.status, (monotonic()-start)*1000)
-                    result = read_completion_stream(response, on_content, cancel, ref)
-                    log_completion(result, ref)
+                    result = read_completion_stream(response, on_content, cancel, ref, self.service)
+                    log_completion(result, ref, self.provider)
                     return result
                 raw = response.read(3_000_001)
-                log.info("subq response ref=%s http=%d elapsed_ms=%d",
+                log.info(f"{self.provider} response ref=%s http=%d elapsed_ms=%d",
                          ref, response.status, (monotonic()-start)*1000)
                 try:
                     result = json.loads(raw)
                     if isinstance(result, dict) and len(raw) <= 3_000_000:
-                        log_completion(result, ref)
+                        log_completion(result, ref, self.provider)
                         return result
                 except (ValueError, UnicodeError):
                     pass
-                log.warning("subq invalid_response ref=%s response_bytes=%d", ref, len(raw))
-                raise ValueError(f"SubQ returned an unreadable response (ref {ref}).")
+                log.warning(f"{self.provider} invalid_response ref=%s response_bytes=%d", ref, len(raw))
+                raise ValueError(f"{self.service} returned an unreadable response (ref {ref}).")
         except HTTPError as exc:
             try:
-                code = json.loads(exc.read(16_384))["error"]["code"]
+                error = json.loads(exc.read(16_384))["error"]
+                code = error.get("status") or error.get("code")
+                if any(isinstance(item, dict) and item.get("reason") == "API_KEY_INVALID"
+                       for item in error.get("details") or ()):
+                    code = "API_KEY_INVALID"
                 code = code if isinstance(code, str) and code in API_ERROR_CODES else "-"
-            except (OSError, TypeError, ValueError, KeyError):
+            except (OSError, TypeError, ValueError, KeyError, AttributeError):
                 code = "-"
             finally:
                 exc.close()
-            if purpose == "connection_test" and not self.key and exc.code == 401:
-                log.info("subq reachable ref=%s http=%d code=%s elapsed_ms=%d",
+            if purpose == "connection_test" and not self.key and exc.code in self.anonymous_statuses:
+                log.info(f"{self.provider} reachable ref=%s http=%d code=%s elapsed_ms=%d",
                          ref, exc.code, code, (monotonic()-start)*1000)
             else:
-                log.warning("subq http_failure ref=%s http=%d code=%s elapsed_ms=%d",
+                log.warning(f"{self.provider} http_failure ref=%s http=%d code=%s elapsed_ms=%d",
                             ref, exc.code, code, (monotonic()-start)*1000)
-            raise SubQHTTPError(exc.code, ref) from None
+            raise ProviderHTTPError(exc.code, ref, self.service, code) from None
         except (URLError, OSError, IncompleteRead) as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
-            category, detail = network_failure(reason, proxy_configured)
-            log.warning("subq network_failure ref=%s category=%s errno=%s winerror=%s elapsed_ms=%d",
+            category, detail = network_failure(reason, proxy_configured, self.service)
+            log.warning(f"{self.provider} network_failure ref=%s category=%s errno=%s winerror=%s elapsed_ms=%d",
                         ref, category, getattr(reason, "errno", None), getattr(reason, "winerror", None),
                         (monotonic()-start)*1000)
-            raise SubQNetworkError(f"{detail} (ref {ref}). See Settings → Diagnostics.",
+            raise ProviderNetworkError(f"{detail} (ref {ref}). See Settings → Diagnostics.",
                                    category in ("timeout", "connection_lost")
                                    or isinstance(reason, IncompleteRead)) from None
 
     def teach(self, context, original, crop, cancel, on_segment=None):
         if not self.key:
-            raise ValueError("Add a SubQ API key in Settings or choose the offline Mock provider.")
+            raise ValueError(f"Add a {self.service} API key in Settings or choose the offline Mock provider.")
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": [
             {"type": "text", "text": json.dumps(context, ensure_ascii=False, separators=(",", ":"))},
             *image_parts(original),
@@ -472,7 +490,7 @@ class Savant:
         frames = {original.frame.id: original.frame}
         segments, rejected = [], 0
         budget, inspected, network_retry, quick_attempt = TEACHING_TOKENS, False, False, True
-        permit_crop = crop is not None and context.get("screen_marks_available") is not False and (
+        permit_crop = self.supports_inspection and crop is not None and context.get("screen_marks_available") is not False and (
             context.get("allow_screen_inspection") is True or not original.frame.ocr)
         started = monotonic()
 
@@ -482,7 +500,7 @@ class Savant:
                 raise ValueError("This lesson exceeded Chalk’s step limit.")
             parsed, count = decode_plan({"content": json.dumps({"segments": [raw]})})
             if not segments:
-                log.info("subq first_teaching_step elapsed_ms=%d", (monotonic()-started)*1000)
+                log.info(f"{self.provider} first_teaching_step elapsed_ms=%d", (monotonic()-started)*1000)
             segments.extend(parsed)
             rejected += count
             if on_segment:
@@ -491,7 +509,7 @@ class Savant:
         while True:
             check_cancel(cancel)
             payload = {
-                "model": MODEL, "messages": messages, "reasoning_effort": "low", "max_tokens": budget,
+                "model": self.model, "messages": messages, "reasoning_effort": "low", "max_tokens": budget,
                 "response_format": {"type": "json_schema", "json_schema": {
                     "name": "teaching_plan", "strict": True, "schema": PLAN_SCHEMA}},
             }
@@ -501,30 +519,30 @@ class Savant:
                 if self.transport:
                     result = self.transport(payload)
                 else:
-                    allow_backup, quick_attempt = quick_attempt, False
+                    allow_backup, quick_attempt = self.backup_enabled and quick_attempt, False
                     result = self._first_stream(payload, cancel, emit, allow_backup)
-            except SubQNetworkError as exc:
+            except ProviderNetworkError as exc:
                 if segments or network_retry or not exc.retryable:
                     raise
                 network_retry = True
-                log.warning("subq retry reason=network_before_first_segment")
+                log.warning(f"{self.provider} retry reason=network_before_first_segment")
                 continue
             check_cancel(cancel)
             try:
                 choice = result["choices"][0]
                 reason, message = choice.get("finish_reason"), choice["message"]
             except (IndexError, KeyError, TypeError, AttributeError):
-                raise ValueError("SubQ returned no teaching response. See Settings → Diagnostics.") from None
+                raise ValueError(f"{self.service} returned no teaching response. See Settings → Diagnostics.") from None
             if reason == "content_filter":
-                raise ValueError("SubQ’s content filter stopped the teaching response.")
+                raise ValueError(f"{self.service}’s content filter stopped the teaching response.")
             if reason == "length":
                 if segments:
-                    log.warning("subq output capped after %d completed steps", len(segments))
-                    raise ValueError("SubQ reached its output limit before finishing this lesson.")
+                    log.warning(f"{self.provider} output capped after %d completed steps", len(segments))
+                    raise ValueError(f"{self.service} reached its output limit before finishing this lesson.")
                 if budget == RETRY_TEACHING_TOKENS:
-                    raise ValueError("SubQ reached its output token limit even after retrying.")
+                    raise ValueError(f"{self.service} reached its output token limit even after retrying.")
                 budget = RETRY_TEACHING_TOKENS
-                log.warning("subq retry reason=length next_max_tokens=%d", budget)
+                log.warning(f"{self.provider} retry reason=length next_max_tokens=%d", budget)
                 continue
             calls = message.get("tool_calls") or []
             if not calls:
@@ -535,11 +553,11 @@ class Savant:
                         for segment in parsed:
                             check_cancel(cancel)
                             on_segment(segment, dict(frames))
-                log.info("subq plan segments=%d actions=%d rejected=%d",
+                log.info(f"{self.provider} plan segments=%d actions=%d rejected=%d",
                          len(segments), sum(len(s.actions) for s in segments), rejected)
                 return tuple(segments), frames, rejected
             if inspected or segments:
-                raise ValueError("SubQ could not finish after inspecting the source.")
+                raise ValueError(f"{self.service} could not finish after inspecting the source.")
             inspected = True
             messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
             images = []
@@ -561,7 +579,27 @@ class Savant:
                                  "content": json.dumps(output, ensure_ascii=False)})
             if images:
                 messages.append({"role": "user", "content": images})
-            log.info("subq inspection calls=%d crops=%d", len(calls), int(bool(images)))
+            log.info(f"{self.provider} inspection calls=%d crops=%d", len(calls), int(bool(images)))
+
+
+class Savant(ChatTutor):
+    name = "SubQ Savant"
+    service = "SubQ"
+    provider = "subq"
+    endpoint = ENDPOINT
+    model = MODEL
+    supports_inspection = True
+    backup_enabled = True
+    connection_tokens = 32
+
+
+class Gemini(ChatTutor):
+    name = "Gemini"
+    service = "Gemini"
+    provider = "gemini"
+    endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    model = "gemini-4-hydrogen"
+    connection_requires_key = True
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -572,9 +610,9 @@ class NoRedirect(HTTPRedirectHandler):
 class Mock:
     """An offline drawing diagnostic, independent of the question or domain."""
 
-    name = "Mock · offline"
+    name = "Mock (offline)"
 
-    def teach(self, context, original, crop, cancel):
+    def teach(self, context, original, crop, cancel, on_segment=None):
         check_cancel(cancel)
         frame = original.frame
         item_id = "sample" + frame.id[1:9]
@@ -593,3 +631,6 @@ class Mock:
                           "bbox": [80, 90, 740, 185], "text": "Chalk drawing diagnostic"}}
         segments, rejected = parse_plan({"segments": [{"speech": speech, "actions": [action]}]})
         return segments, {frame.id: frame}, rejected
+
+
+PROVIDERS = {"mock": Mock, "subq": Savant, "gemini": Gemini}

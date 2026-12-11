@@ -193,6 +193,25 @@ class WindowsDesktop(unittest.TestCase):
         finally:
             dialog.hide()
 
+    def test_switching_to_gemini_loads_and_saves_only_its_key(self):
+        from chalk.ui import Settings
+
+        owner = SimpleNamespace(panel=None, provider="subq", key="saved-subq", voice_id="",
+                                rate=0, volume=100, language="", pen_width=3, highlight_width=15,
+                                pen_opacity=1., highlight_opacity=.38, pen_color="#237edb",
+                                highlight_color="#f4c52b")
+        dialog = Settings(owner, [])
+        with (patch("chalk.ui.windows.read_key", side_effect=["saved-gemini", "replacement-gemini"]) as read,
+              patch("chalk.ui.windows.save_key") as save):
+            dialog.provider.setCurrentIndex(dialog.provider.findData("gemini"))
+            self.assertEqual(dialog.key.text(), "saved-gemini")
+            dialog.key.setText("replacement-gemini")
+            dialog.accept()
+        self.assertEqual(dialog.saved_key, "replacement-gemini")
+        self.assertEqual(owner.key, "saved-subq")
+        self.assertEqual([call.args for call in read.call_args_list], [("gemini",), ("gemini",)])
+        save.assert_called_once_with("replacement-gemini", "gemini")
+
     def test_grounded_overlay_draws_and_reports_an_expired_source(self):
         from PIL import Image
         from PySide6.QtCore import QSettings

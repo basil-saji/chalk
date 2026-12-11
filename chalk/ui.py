@@ -18,7 +18,7 @@ from .controls import FLOAT_STYLE, Panel
 from .diagnostics import log, log_path
 from .drawing import Canvas, bounds, fit_board_text, text_layout
 from .model import BOARD_SIZE, Object, prepare
-from .teacher import Cancelled, Mock, Savant, check_cancel
+from .teacher import PROVIDERS, Cancelled, Mock, check_cancel
 from .timeline import DEFER_DRAWING, Timeline
 
 
@@ -197,36 +197,30 @@ class Settings(QDialog):
         root.addWidget(tabs)
         form = self.tab(tabs, "AI provider")
         self.provider = QComboBox()
-        self.provider.addItem("Mock (offline)", "mock")
-        self.provider.addItem("SubQ Savant", "subq")
+        for provider, engine in PROVIDERS.items():
+            self.provider.addItem(engine.name, provider)
         self.provider.setCurrentIndex(self.provider.findData(owner.provider))
         form.addRow("Provider", self.provider)
         self.key = QLineEdit()
-        self.key.setAccessibleName("SubQ API key")
+        self.key.setAccessibleName("API key")
         self.key.setMaxLength(1024)
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.original_key = owner.key
-        self.key.setText(self.original_key)
-        self.key.setPlaceholderText("Paste your SubQ API key")
-        self.key.textEdited.connect(lambda value: self.provider.setCurrentIndex(
-            self.provider.findData("subq")) if value.strip() else None)
         key_row = QHBoxLayout()
         key_row.addWidget(self.key, 1)
-        reveal = button("Show", checkable=True)
-        reveal.setAutoDefault(False)
-        reveal.toggled.connect(lambda visible: self.show_key(reveal, visible))
-        key_row.addWidget(reveal)
-        form.addRow("SubQ API key", key_row)
-        key_status = QLabel("A SubQ key is configured." if owner.key else
-                            "Keys are saved in Windows Credential Manager.")
-        key_status.setObjectName("settingsHelp")
-        form.addRow("", key_status)
+        self.reveal = button("Show", checkable=True)
+        self.reveal.setAutoDefault(False)
+        self.reveal.toggled.connect(self.show_key)
+        key_row.addWidget(self.reveal)
+        form.addRow("API key", key_row)
+        self.key_status = QLabel()
+        self.key_status.setObjectName("settingsHelp")
+        self.key_status.setWordWrap(True)
+        form.addRow("", self.key_status)
         self.remove = QCheckBox("Remove saved key")
-        self.remove.toggled.connect(lambda remove: self.key.setEnabled(not remove))
-        self.remove.toggled.connect(lambda remove: reveal.setEnabled(not remove))
-        self.remove.toggled.connect(lambda remove: reveal.setChecked(False) if remove else None)
+        self.remove.toggled.connect(self.update_key_controls)
         form.addRow(self.remove)
-        notice = QLabel("SubQ receives the selected monitor screenshot when you ask a question or request a crop.")
+        notice = QLabel("When you ask a question, the selected online provider receives the study screenshot and context. "
+                        "Mock stays offline.")
         notice.setObjectName("settingsHelp")
         notice.setWordWrap(True)
         form.addRow(notice)
@@ -260,11 +254,12 @@ class Settings(QDialog):
             form.addRow(label, color)
         form = self.tab(tabs, "Diagnostics")
         help_text = QLabel("Chalk writes local logs automatically. Logs contain error codes and request "
-                           "timing. The connection test sends a fixed test message using the saved key, if set.")
+                           "timing. The connection test sends a fixed test message using the key entered above. "
+                           "It sends no study content.")
         help_text.setObjectName("settingsHelp")
         help_text.setWordWrap(True)
         form.addRow(help_text)
-        self.connection = button("Test SubQ connection", self.test_subq)
+        self.connection = button("Test provider connection", self.test_connection)
         self.connection.setAutoDefault(False)
         form.addRow(self.connection)
         open_logs = button("Open log folder", self.open_logs)
@@ -282,6 +277,8 @@ class Settings(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        self.provider.currentIndexChanged.connect(self.load_provider_key)
+        self.load_provider_key()
 
     def tab(self, tabs, label):
         page = QWidget()
@@ -292,49 +289,94 @@ class Settings(QDialog):
         return form
 
     def accept(self):
+        selected = self.provider.currentData()
         key = self.key.text().strip()
         self.error.hide()
-        if self.remove.isChecked() or (key and key != self.original_key):
-            if key and not self.remove.isChecked() and any(not 33 <= ord(char) <= 126 for char in key):
-                self.tabs.setCurrentIndex(0)
-                self.error.setText("Paste the API key without spaces or line breaks.")
-                self.error.show()
-                self.key.setFocus()
+        self.saved_key = self.original_key
+        if selected != "mock" and (self.remove.isChecked() or (key and key != self.original_key)):
+            if not self.remove.isChecked() and not self.valid_key(key):
+                self.show_key_error("Paste the API key without spaces or line breaks.")
                 return
             try:
-                windows.save_key("" if self.remove.isChecked() else key)
-                self.owner.key = windows.read_key()
-                log.info("credential change removed=%s configured=%s",
-                         self.remove.isChecked(), bool(self.owner.key))
+                windows.save_key("" if self.remove.isChecked() else key, selected)
+                self.saved_key = windows.read_key(selected)
+                log.info("credential change provider=%s removed=%s configured=%s",
+                         selected, self.remove.isChecked(), bool(self.saved_key))
             except Exception as exc:
                 code = getattr(exc, "winerror", None)
-                log.warning("credential change_failed type=%s winerror=%s", type(exc).__name__, code)
-                self.tabs.setCurrentIndex(0)
-                self.error.setText(f"Windows Credential Manager returned error {code}."
-                                   if code is not None else "Windows could not save the credential.")
-                self.error.show()
-                self.key.setFocus()
+                log.warning("credential change_failed provider=%s type=%s winerror=%s",
+                            selected, type(exc).__name__, code)
+                self.show_key_error(f"Windows Credential Manager returned error {code}."
+                                    if code is not None else "Windows could not save the credential.")
                 return
         super().accept()
 
-    def show_key(self, reveal, visible):
+    def load_provider_key(self):
+        selected = self.provider.currentData()
+        self.connection_check = None
+        self.diagnostic_result.clear()
+        self.error.hide()
+        self.reveal.setChecked(False)
+        self.remove.setChecked(False)
+        self.original_key = ""
+        if selected != "mock":
+            try:
+                self.original_key = self.owner.key if selected == self.owner.provider else windows.read_key(selected)
+            except Exception as exc:
+                log.warning("credential read_failed provider=%s type=%s", selected, type(exc).__name__)
+                self.show_key_error("Windows could not read this provider’s saved credential.")
+        self.key.setText(self.original_key)
+        self.key.setPlaceholderText("Paste this provider’s API key")
+        self.key_status.setText("" if selected == "mock" else "This provider’s key is stored separately in Windows Credential Manager.")
+        self.remove.setEnabled(selected != "mock")
+        self.connection.setEnabled(selected != "mock")
+        self.update_key_controls()
+
+    def update_key_controls(self):
+        enabled = self.provider.currentData() != "mock" and not self.remove.isChecked()
+        self.key.setEnabled(enabled)
+        self.reveal.setEnabled(enabled)
+        if not enabled:
+            self.reveal.setChecked(False)
+
+    def show_key_error(self, message):
+        self.tabs.setCurrentIndex(0)
+        self.error.setText(message)
+        self.error.show()
+        self.key.setFocus()
+
+    @staticmethod
+    def valid_key(key):
+        return all(33 <= ord(char) <= 126 for char in key)
+
+    def show_key(self, visible):
         self.key.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
-        reveal.setText("Hide" if visible else "Show")
+        self.reveal.setText("Hide" if visible else "Show")
 
     def open_logs(self):
         path = log_path()
         if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
             self.diagnostic_result.setText("The local log folder could not be opened.")
 
-    def test_subq(self):
+    def test_connection(self):
+        selected = self.provider.currentData()
+        if selected == "mock":
+            return
+        key = "" if self.remove.isChecked() else self.key.text().strip()
+        if not self.valid_key(key):
+            self.show_key_error("Paste the API key without spaces or line breaks.")
+            return
+        engine = PROVIDERS[selected](key)
+        check = self.connection_check = object()
         self.connection.setEnabled(False)
-        self.diagnostic_result.setText("Checking the SubQ connection…")
+        self.diagnostic_result.setText(f"Checking {engine.name}…")
 
         def done(message):
-            self.connection.setEnabled(True)
-            self.diagnostic_result.setText(message)
+            if self.connection_check is check:
+                self.connection.setEnabled(True)
+                self.diagnostic_result.setText(message)
 
-        self.owner.worker(Savant(self.owner.key).test_connection, done,
+        self.owner.worker(engine.test_connection, done,
                           lambda exc: done(str(exc) if isinstance(exc, ValueError)
                                            else "The connection test could not run. See the local log."))
 
@@ -375,15 +417,16 @@ class Tutor(QObject):
         app.setStyleSheet(STYLE + FLOAT_STYLE)
         self.settings = (settings if settings is not None else
                          QSettings("Chalk", "Diagnostics" if diagnostic else "Chalk"))
-        self.provider = provider or self.settings.value("provider", "mock")
+        selected = provider or self.settings.value("provider", "mock")
+        self.provider = selected if selected in PROVIDERS else "mock"
         try:
-            self.key = windows.read_key()
+            self.key = windows.read_key(self.provider) if self.provider != "mock" else ""
         except Exception as exc:
             self.key = ""
             log.warning("credential read_failed type=%s winerror=%s",
                         type(exc).__name__, getattr(exc, "winerror", None))
         log.info("provider initialized provider=%s key_configured=%s",
-                 "subq" if self.provider == "subq" else "mock", bool(self.key))
+                 self.provider, bool(self.key))
         self.voice_id = self.settings.value("voice", "")
         self.rate = self.settings.value("rate", 0, int)
         self.volume = self.settings.value("volume", 100, int)
@@ -469,7 +512,7 @@ class Tutor(QObject):
         Thread(target=run, daemon=True).start()
 
     def source_name(self):
-        return "Offline mock" if self.provider == "mock" else "SubQ Savant"
+        return PROVIDERS[self.provider].name
 
     def load_json(self, key, default):
         try:
@@ -541,7 +584,10 @@ class Tutor(QObject):
             dialog = Settings(self, installed)
             if not dialog.exec():
                 return
-            self.provider = dialog.provider.currentData()
+            selected = dialog.provider.currentData()
+            if selected != self.provider:
+                self.stop()
+            self.provider, self.key = selected, dialog.saved_key
             self.voice_id = dialog.voices.currentData()
             self.rate, self.volume = dialog.rate.value(), dialog.volume.value()
             self.language = dialog.ocr.text().strip()
@@ -663,13 +709,13 @@ class Tutor(QObject):
         overlay = self.current_overlay()
         self.set_tool("")
         cancel = self.cancel = Event()
-        if self.provider == "subq" and not self.key:
-            log.warning("tutor request_skipped provider=subq reason=missing_key")
-            self.fail(ValueError("Add a SubQ API key in Settings or use the offline Mock provider."))
+        if self.provider != "mock" and not self.key:
+            log.warning("tutor request_skipped provider=%s reason=missing_key", self.provider)
+            self.fail(ValueError(f"Add a {self.source_name()} API key in Settings or use the offline Mock provider."))
             self.panel.question.setText(question)
             return
-        provider = Mock() if self.provider == "mock" else Savant(self.key)
-        log.info("tutor request_started provider=%s", "mock" if self.provider == "mock" else "subq")
+        provider = Mock() if self.provider == "mock" else PROVIDERS[self.provider](self.key)
+        log.info("tutor request_started provider=%s", self.provider)
         self.submitted_at = monotonic()
         self.panel.set_state("Processing")
         self.panel.show_caption("")
@@ -732,7 +778,7 @@ class Tutor(QObject):
                         raise ValueError("The source changed. Ask again on the new screen.")
                     return capture.analyze(latest, *metrics, crop=region, language=language)
 
-                if isinstance(provider, Savant):
+                if not isinstance(provider, Mock):
                     return provider.teach(context, original, crop, cancel, on_segment=lambda segment, frames:
                         self.dispatch.emit(lambda: self.stream_segment(segment, frames, cancel)))
                 return provider.teach(context, original, crop, cancel)

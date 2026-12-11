@@ -65,32 +65,40 @@ def foreground():
     return None if pid.value == os.getpid() else int(hwnd)
 
 
-def read_key():
+KEY_STORES = {
+    "subq": ("Chalk/SubQ", "SUBQ_API_KEY"),
+    "gemini": ("Chalk/Gemini", "GEMINI_API_KEY"),
+}
+
+
+def read_key(provider="subq"):
     import pywintypes
     import win32cred
 
+    target, env_var = KEY_STORES[provider]
     try:
-        item = win32cred.CredRead("Chalk/SubQ", win32cred.CRED_TYPE_GENERIC)
+        item = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)
     except pywintypes.error as exc:
         if exc.winerror != 1168:
             raise
-        return os.getenv("SUBQ_API_KEY", "").strip()
+        return os.getenv(env_var, "").strip()
     blob = item["CredentialBlob"]
     return (blob.decode("utf-16-le") if isinstance(blob, bytes) else blob).rstrip("\0")
 
 
-def save_key(key):
+def save_key(key, provider="subq"):
     import pywintypes
     import win32cred
 
+    target, _ = KEY_STORES[provider]
     if key:
-        win32cred.CredWrite({"Type": win32cred.CRED_TYPE_GENERIC, "TargetName": "Chalk/SubQ",
+        win32cred.CredWrite({"Type": win32cred.CRED_TYPE_GENERIC, "TargetName": target,
                             "CredentialBlob": key,
                             "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
                             "UserName": "Chalk"})
     else:
         try:
-            win32cred.CredDelete("Chalk/SubQ", win32cred.CRED_TYPE_GENERIC)
+            win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC)
         except pywintypes.error as exc:
             if exc.winerror != 1168:
                 raise

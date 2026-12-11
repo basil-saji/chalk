@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event
 
 from .diagnostics import log, log_path, start_logging
+from .teacher import PROVIDERS
 
 
 def audio_probe(output):
@@ -39,7 +40,6 @@ def audio_probe(output):
 def study_probe(args, app):
     from . import capture, windows
     from .model import prepare
-    from .teacher import Mock, Savant
     from PySide6.QtWidgets import QWidget
 
     screen = app.primaryScreen()
@@ -65,7 +65,8 @@ def study_probe(args, app):
                 json.dumps(asdict(original.frame), ensure_ascii=False, indent=2), encoding="utf-8")
             print("Saved screenshot and OCR:", args.output.resolve())
         if args.diagnose == "ai":
-            provider = Savant(windows.read_key()) if args.provider == "subq" else Mock()
+            selected = args.provider or "mock"
+            provider = PROVIDERS[selected]() if selected == "mock" else PROVIDERS[selected](windows.read_key(selected))
             print("Provider:", provider.name)
             context = {"question": args.question, "whiteboard": [], "selection": None}
             segments, frames, rejected = provider.teach(
@@ -93,7 +94,7 @@ def study_probe(args, app):
 def main():
     parser = argparse.ArgumentParser(description="Chalk Windows desktop tutor")
     parser.add_argument("--diagnose", choices=("ui", "screen", "ai", "speech", "connection"))
-    parser.add_argument("--provider", choices=("mock", "subq"))
+    parser.add_argument("--provider", choices=tuple(PROVIDERS))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--image", type=Path, help="Use an existing screenshot for a CLI diagnostic")
     parser.add_argument("--question", default='Highlight the line "The capacitor stores electrical energy."')
@@ -106,13 +107,16 @@ def main():
     log.info("app started mode=%s", args.diagnose or "desktop")
     try:
         if args.diagnose == "connection":
-            from .teacher import Savant
             from .windows import read_key
 
             if logging_enabled:
                 print(f"Chalk log: {log_path()}", flush=True)
-            key = read_key() if args.provider == "subq" else ""
-            print(Savant(key).test_connection())
+            if args.provider == "mock":
+                print("Mock is offline. It does not use a network connection.")
+                return 0
+            selected = args.provider or "subq"
+            key = read_key(selected) if args.provider else ""
+            print(PROVIDERS[selected](key).test_connection())
             return 0
         if args.diagnose == "speech":
             return audio_probe(args.output or Path("chalk-speech.wav"))
