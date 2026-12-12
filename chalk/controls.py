@@ -189,8 +189,9 @@ class Fab(IconButton):
 
 
 class Panel(QWidget):
-    def __init__(self, owner, diagnostic, flags):
+    def __init__(self, owner, diagnostic, flags, *, demo_capture=False):
         super().__init__(None, flags | Qt.WindowType.FramelessWindowHint)
+        self.demo_capture = demo_capture
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle("Chalk")
         self.anchor = QPoint()
@@ -387,4 +388,4 @@ class Panel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.excluded = windows.exclude(int(self.winId()))
+        self.excluded = windows.exclude(int(self.winId()), enabled=not self.demo_capture)

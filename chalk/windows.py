@@ -4,6 +4,12 @@ import os
 
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+kernel32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD,
+                                               wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
@@ -36,8 +42,10 @@ def monitor_pixels(hwnd):
     return r.left, r.top, r.right-r.left, r.bottom-r.top
 
 
-def exclude(hwnd):
-    return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))  # WDA_EXCLUDEFROMCAPTURE
+def exclude(hwnd, *, enabled=True):
+    # WDA_EXCLUDEFROMCAPTURE in normal sessions, WDA_NONE for demo screenshots.
+    applied = user32.SetWindowDisplayAffinity(hwnd, 0x11 if enabled else 0)
+    return enabled and bool(applied)
 
 
 def raise_overlay(hwnd):
@@ -63,6 +71,26 @@ def foreground():
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return None if pid.value == os.getpid() else int(hwnd)
+
+
+def is_snipping_tool(hwnd):
+    if not hwnd:
+        return False
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    process = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return False
+    try:
+        path = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(path))
+        if not kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
+            return False
+        return os.path.basename(path.value).casefold() in {
+            "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe"
+        }
+    finally:
+        kernel32.CloseHandle(process)
 
 
 KEY_STORES = {

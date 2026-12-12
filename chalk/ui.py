@@ -61,7 +61,7 @@ def button(text, handler=None, checkable=False, tip=""):
 
 
 class Overlay(Canvas):
-    def __init__(self, screen):
+    def __init__(self, screen, *, demo_capture=False):
         super().__init__(overlay=True)
         self.screen_ref = screen
         self.setWindowFlags(TOP | Qt.WindowType.FramelessWindowHint | NO_FOCUS)
@@ -71,7 +71,7 @@ class Overlay(Canvas):
         self.setGeometry(screen.geometry())
         self.show()
         self.lower()
-        self.excluded = windows.exclude(int(self.winId()))
+        self.excluded = windows.exclude(int(self.winId()), enabled=not demo_capture)
         self.configure("", initial=True)
         screen.geometryChanged.connect(self.setGeometry)
 
@@ -172,7 +172,7 @@ class Board(QWidget):
         elif not self.isVisible() or self.isMinimized() or self.isFullScreen():
             self.showNormal()
         self.full.setText("Exit full screen" if self.isFullScreen() else "Full screen")
-        self.excluded = windows.exclude(int(self.winId()))
+        self.excluded = windows.exclude(int(self.winId()), enabled=not self.owner.demo_capture)
         self.raise_()
         self.owner.panel.raise_()
         if not passive:
@@ -417,9 +417,11 @@ class Settings(QDialog):
 class Tutor(QObject):
     dispatch = Signal(object)
 
-    def __init__(self, app, diagnostic=False, provider=None, settings=None, gemini_model=None):
+    def __init__(self, app, diagnostic=False, provider=None, settings=None, gemini_model=None, *,
+                 demo_capture=False):
         super().__init__()
         self.app = app
+        self.demo_capture = demo_capture
         self.dispatch.connect(self.call_gui)
         app.setStyleSheet(STYLE + FLOAT_STYLE)
         self.settings = (settings if settings is not None else
@@ -474,7 +476,7 @@ class Tutor(QObject):
         self.cancel = Event()
         self.released = Event()
         self.listen_job = None
-        self.panel = Panel(self, diagnostic, TOP)
+        self.panel = Panel(self, diagnostic, TOP, demo_capture=self.demo_capture)
         self.prepare_timer = QTimer(self)
         self.prepare_timer.setSingleShot(True)
         self.prepare_timer.setInterval(180)
@@ -545,7 +547,7 @@ class Tutor(QObject):
         self.settings.setValue("board", json.dumps(list(map(asdict, self.board.canvas.scene.objects.values()))))
 
     def add_screen(self, screen):
-        overlay = self.overlays[screen] = Overlay(screen)
+        overlay = self.overlays[screen] = Overlay(screen, demo_capture=self.demo_capture)
         overlay.on_edit = lambda: self.ink_edited(overlay)
         self.apply_ink(overlay)
 
@@ -1289,6 +1291,8 @@ class Tutor(QObject):
 
     def watch(self):
         foreground = windows.foreground()
+        if self.demo_capture and windows.is_snipping_tool(foreground):
+            return
         if foreground and self.external and foreground != self.external:
             for overlay in self.overlays.values():
                 self.invalidate(overlay)
@@ -1316,6 +1320,8 @@ class Tutor(QObject):
 
         def sampled(results):
             self.watching = False
+            if self.demo_capture and windows.is_snipping_tool(windows.foreground()):
+                return
             for overlay, sample in results.items():
                 if overlay not in self.overlays.values() or requests[overlay][2] != overlay.capture_epoch:
                     continue

@@ -53,6 +53,15 @@ When you submit an online question, the selected provider receives a screenshot 
 
 Chalk uses one source monitor per question. Precise localization is harder for small or ambiguous objects. Paused video and static pages provide more stable targets. Windows capture protection or exclusion limitations can restrict screenshots and live crops. If an offline dictation recognizer is unavailable, you can still type your questions.
 
+## Take a demo screenshot
+
+Quit any running Chalk instance, then launch it with `.\launch.cmd --demo-capture`.
+Wait for the drawing you want to capture, then press **Win + Shift + S**. Use
+`.\launch.cmd --diagnose ui --demo-capture` for an offline demo with sample study
+material. The option makes the floating controls, annotations, and whiteboard
+capturable for that session. Close Chalk and launch normally to restore its usual
+screen capture exclusions.
+
 ## Diagnostics and development
 
 ```powershell

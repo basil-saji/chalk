@@ -21,6 +21,41 @@ class WindowsDesktop(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
         cls.app.setQuitOnLastWindowClosed(False)
 
+    def test_demo_windows_allow_capture_and_snipping_preserves_source(self):
+        import ctypes
+        from ctypes import wintypes
+        from PySide6.QtCore import QSettings
+        from chalk.ui import Tutor
+
+        with TemporaryDirectory() as folder:
+            settings = QSettings(str(Path(folder)/"demo.ini"), QSettings.Format.IniFormat)
+            tutor = Tutor(self.app, diagnostic=True, settings=settings, demo_capture=True)
+            try:
+                tutor.open_board()
+                affinity = ctypes.windll.user32.GetWindowDisplayAffinity
+                affinity.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+                for widget in (tutor.panel, tutor.board, *tutor.overlays.values()):
+                    value = wintypes.DWORD()
+                    self.assertTrue(affinity(int(widget.winId()), ctypes.byref(value)))
+                    self.assertEqual(value.value, 0)
+                    self.assertFalse(widget.excluded)
+
+                tutor.external = 123
+                with patch("chalk.ui.windows.foreground", return_value=456), \
+                        patch("chalk.ui.windows.is_snipping_tool", return_value=True), \
+                        patch.object(tutor, "invalidate") as invalidate:
+                    tutor.watch()
+                    invalidate.assert_not_called()
+                    self.assertEqual(tutor.external, 123)
+            finally:
+                tutor.stop()
+                tutor.timer.stop()
+                tutor.watch_timer.stop()
+                tutor.board.hide()
+                tutor.panel.hide()
+                for overlay in tutor.overlays.values():
+                    overlay.hide()
+
     def test_fixture_overlay_and_whiteboard(self):
         from PySide6.QtCore import QPoint, QSettings, Qt
         from PySide6.QtTest import QTest

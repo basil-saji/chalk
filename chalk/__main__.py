@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--provider", choices=tuple(PROVIDERS))
     parser.add_argument("--gemini-model", choices=GEMINI_MODELS)
     parser.add_argument("--visual-debug", action="store_true", help="Log sanitised visual-action traces")
+    parser.add_argument("--demo-capture", action="store_true", help="Include Chalk windows in demo screenshots")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--image", type=Path, help="Use an existing screenshot for a CLI diagnostic")
     parser.add_argument("--question", default='Highlight the line "The capacitor stores electrical energy."')
@@ -146,7 +147,7 @@ def main():
         if sheet:
             sheet.show()
         tutor = Tutor(app, diagnostic, args.provider or ("mock" if diagnostic else None),
-                      gemini_model=args.gemini_model)
+                      gemini_model=args.gemini_model, demo_capture=args.demo_capture)
         return app.exec()
     except Exception as exc:
         log.warning("app operation_failed mode=%s type=%s",
