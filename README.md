@@ -1,6 +1,12 @@
 # Chalk
 
-Chalk is a Windows desktop tutor that can see your study material, talk through a question, and draw as it explains. It can highlight a line in a PDF, circle part of a paused lecture, or build an editable diagram on a whiteboard that stays available between questions.
+**Your screen. Your classroom. Your personal teacher.**
+
+Chalk is a screen-aware AI tutor for Windows. Ask a question by voice or text while studying a PDF, presentation, or lecture. Chalk uses what’s visible on your screen to answer, highlight a passage, circle a detail, or build a diagram on an interactive whiteboard. Its narration and drawing stay in sync.
+
+## Why Chalk?
+
+When you study on your own, getting unstuck can mean switching apps, copying context, and figuring out how a text explanation relates to the material in front of you. Chalk brings guidance to the screen you’re already using, so you can ask about a specific detail and see the explanation take shape beside it.
 
 ## Quick start
 
@@ -23,7 +29,9 @@ Run the installer again after pulling an update that changes dependencies. It in
 
 Try asking “Highlight this sentence and explain it,” “What does the component I circled do?”, or “Draw a timing diagram showing a clock and its divide-by-two output.”
 
-## Providers
+## Providers and API keys
+
+Chalk uses a **Bring Your Own Key Model (BYOK)** for online tutoring. Set up a key with your chosen provider, then add it under **Settings → AI provider**. The offline Mock provider is available without a key.
 
 | Provider | Models | Setup |
 | --- | --- | --- |
