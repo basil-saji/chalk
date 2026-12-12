@@ -803,12 +803,14 @@ class Tutor(QObject):
         # Hide unsupported windows instead of changing the opacity of Qt's layered HWND.
         hidden = []
         for widget in (self.panel, self.board, *self.overlays.values()):
-            if widget.isVisible() and not getattr(widget, "excluded", False):
+            if not self.demo_capture and widget.isVisible() and not getattr(widget, "excluded", False):
                 hidden.append(widget)
                 widget.hide()
-        if not overlay.excluded:
+        if not overlay.excluded and not self.demo_capture:
             log.info("overlay capture using layered-window fallback")
         context["screen_marks_available"] = True
+        if self.demo_capture or hidden:
+            context["allow_screen_inspection"] = False
         self.capture_pending = True
 
         def restore():
@@ -859,7 +861,7 @@ class Tutor(QObject):
 
                 def crop(region):
                     check_cancel(cancel)
-                    if hidden:
+                    if self.demo_capture or hidden:
                         raise ValueError("Fresh crops require Windows capture exclusion on this desktop")
                     latest = capture.grab(metrics[2])
                     if capture.changed(original.fingerprint, capture.signature(latest), region):
@@ -900,8 +902,19 @@ class Tutor(QObject):
             if not cancel.is_set():
                 self.fail(exc)
 
-        QTimer.singleShot(50 if hidden else 0, lambda: self.worker(
-            lambda: capture.grab(metrics[2], include_layered=overlay.excluded), source_ready, failed))
+        def start_capture():
+            if self.demo_capture:
+                try:
+                    raw = self.grab_demo_screens({overlay: metrics[2]})[overlay]
+                except OSError as exc:
+                    failed(exc)
+                else:
+                    source_ready(raw)
+            else:
+                self.worker(lambda: capture.grab(metrics[2], include_layered=overlay.excluded),
+                            source_ready, failed)
+
+        QTimer.singleShot(50 if hidden else 0, start_capture)
 
     def set_ocr_status(self, status, cancel):
         if self.cancel is cancel and not cancel.is_set():
@@ -1289,6 +1302,29 @@ class Tutor(QObject):
         if self.turn_image and self.turn_image[0] is overlay:
             self.turn_image = None
 
+    def grab_demo_screens(self, rectangles):
+        from mss.exception import ScreenShotError
+
+        # Demo windows remain visible on the desktop. Exclude their pixels only
+        # for Chalk's own capture, including the samples that check for staleness.
+        excluded = []
+        try:
+            for widget in (self.panel, self.board, *self.overlays.values()):
+                if not widget.isVisible() or getattr(widget, "excluded", False):
+                    continue
+                hwnd = int(widget.winId())
+                if not windows.set_capture_affinity(hwnd, excluded=True):
+                    raise OSError("Chalk couldn’t keep its demo windows out of the study capture.")
+                excluded.append(hwnd)
+            windows.flush_compositor()
+            return {overlay: capture.grab(rect) for overlay, rect in rectangles.items()}
+        except ScreenShotError as exc:
+            raise OSError("Chalk couldn’t capture the study screen in demo mode.") from exc
+        finally:
+            for hwnd in excluded:
+                if not windows.set_capture_affinity(hwnd, excluded=False):
+                    log.warning("Could not restore screen capture for a demo window")
+
     def watch(self):
         foreground = windows.foreground()
         if self.demo_capture and windows.is_snipping_tool(foreground):
@@ -1348,6 +1384,16 @@ class Tutor(QObject):
                     if not active or len(expired) == len(active):
                         overlay.valid_captures.discard(key)
                         self.sources.pop(key, None)
+
+        if self.demo_capture:
+            try:
+                images = self.grab_demo_screens({overlay: value[0] for overlay, value in requests.items()})
+            except OSError:
+                self.watching = False
+                log.warning("Demo visual verification capture failed")
+            else:
+                sampled({overlay: capture.signature(image) for overlay, image in images.items()})
+            return
 
         self.worker(lambda: {o: capture.signature(capture.grab(rect, include_layered=False)
                                                  if not excluded else capture.grab(rect))

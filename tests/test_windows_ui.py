@@ -40,6 +40,53 @@ class WindowsDesktop(unittest.TestCase):
                     self.assertEqual(value.value, 0)
                     self.assertFalse(widget.excluded)
 
+                from PIL import Image
+                from chalk import capture
+                from chalk.model import Action, Frame
+
+                overlay = tutor.overlays[self.app.primaryScreen()]
+                rect = overlay.pixel_rect()
+                raster = Image.new("RGB", rect[2:], "white")
+                size = overlay.width(), overlay.height()
+                frame = Frame("demo-frame", "test", size, rect, (0, 0, *size))
+                baseline = capture.signature(raster)
+                tutor.frames = {frame.id: frame}
+                tutor.turn_image = (overlay, baseline, None, tutor.cancel)
+                tutor.external = None
+                tutor.samples[overlay] = baseline
+                table = Action("draw_table", "overlay", {"id": "table", "capture_id": frame.id,
+                    "bbox": [250, 250, 750, 750], "rows": [["A", "B"], ["0", "1"]]}, 100)
+
+                sampled_affinities = []
+
+                def internal_grab(_, **kwargs):
+                    for widget in (tutor.panel, tutor.board, overlay):
+                        value = wintypes.DWORD()
+                        sampled_affinities.append(
+                            value.value if affinity(int(widget.winId()), ctypes.byref(value)) else None)
+                    return raster
+
+                with patch("chalk.ui.windows.foreground", return_value=None):
+                    handle = tutor.begin_action(table)
+                    self.assertIsNotNone(handle)
+                    tutor.update_action(handle, .7)
+                    with patch("chalk.ui.capture.grab", side_effect=internal_grab) as grab:
+                        tutor.watch()
+                        self.wait_for(lambda: not tutor.watching)
+                    grab.assert_called_once()
+                    self.assertEqual(sampled_affinities, [0x11]*3)
+                    self.assertEqual(tutor.finish_action(handle, True).status, "committed")
+                value = wintypes.DWORD()
+                self.assertTrue(affinity(int(overlay.winId()), ctypes.byref(value)))
+                self.assertEqual(value.value, 0)
+                table_object = overlay.scene.objects["table"]
+                self.assertTrue(overlay.visible(table_object))
+                changed_raster = Image.new("RGB", raster.size, "black")
+                with patch("chalk.ui.windows.foreground", return_value=None), \
+                        patch("chalk.ui.capture.grab", return_value=changed_raster):
+                    tutor.watch()
+                self.assertFalse(overlay.visible(table_object))
+
                 tutor.external = 123
                 with patch("chalk.ui.windows.foreground", return_value=456), \
                         patch("chalk.ui.windows.is_snipping_tool", return_value=True), \

@@ -5,6 +5,7 @@ import os
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
 kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
@@ -42,10 +43,18 @@ def monitor_pixels(hwnd):
     return r.left, r.top, r.right-r.left, r.bottom-r.top
 
 
-def exclude(hwnd, *, enabled=True):
+def set_capture_affinity(hwnd, *, excluded):
     # WDA_EXCLUDEFROMCAPTURE in normal sessions, WDA_NONE for demo screenshots.
-    applied = user32.SetWindowDisplayAffinity(hwnd, 0x11 if enabled else 0)
-    return enabled and bool(applied)
+    return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11 if excluded else 0))
+
+
+def exclude(hwnd, *, enabled=True):
+    applied = set_capture_affinity(hwnd, excluded=enabled)
+    return enabled and applied
+
+
+def flush_compositor():
+    dwmapi.DwmFlush()
 
 
 def raise_overlay(hwnd):
