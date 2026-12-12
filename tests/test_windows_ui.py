@@ -107,7 +107,21 @@ class WindowsDesktop(unittest.TestCase):
                 self.assertTrue(tutor.board.isVisible())
                 prior = set(tutor.board.canvas.scene.objects)
                 self.wait_for(lambda: not tutor.timeline.active)
-                tutor.timeline.play = tutor.play
+
+                def ongoing_play(text):
+                    from threading import Thread
+
+                    job = Playback(position=len(text))
+                    job.started.set()
+
+                    def wait_for_stop():
+                        job.cancelled.wait(3)
+                        job.finished.set()
+
+                    Thread(target=wait_for_stop, daemon=True).start()
+                    return job
+
+                tutor.timeline.play = ongoing_play
                 tutor.ask("Draw a timing waveform")
                 self.wait_for(lambda: tutor.timeline.running)
                 playback = tutor.timeline.playback
@@ -264,6 +278,69 @@ class WindowsDesktop(unittest.TestCase):
                 self.assertIs(fallback[0], tutor.board.canvas)
                 tutor.finish_action(fallback, True)
                 self.assertEqual(tutor.board.canvas.scene.objects["onScreenCode"].kind, "code")
+            finally:
+                tutor.stop()
+                tutor.timer.stop()
+                tutor.watch_timer.stop()
+                tutor.board.hide()
+                tutor.panel.hide()
+                for layer in tutor.overlays.values():
+                    layer.hide()
+
+    def test_runtime_repairs_a_missing_wire_without_replacing_committed_components(self):
+        import json
+        from io import BytesIO
+        from PIL import Image
+        from PySide6.QtCore import QSettings
+        from chalk.capture import Screenshot, signature
+        from chalk.execution import ExecutionOutcome
+        from chalk.model import Action, Frame, Object, Segment
+        from chalk.speech import Playback
+        from chalk.teacher import Gemini, TurnBudget
+        from chalk.ui import Tutor
+
+        with TemporaryDirectory() as folder:
+            settings = QSettings(str(Path(folder)/"repair.ini"), QSettings.Format.IniFormat)
+            tutor = Tutor(self.app, diagnostic=True, settings=settings)
+            overlay = tutor.overlays[self.app.primaryScreen()]
+            a, b = Object("r", "resistor", (60, 70, 95, 85)), Object("c", "capacitor", (380, 70, 95, 85))
+            tutor.board.canvas.scene.put(a)
+            tutor.board.canvas.scene.put(b)
+            tutor.history = [{"role": "student", "text": "Connect the resistor to the capacitor."}]
+            wire = Action("connect", "whiteboard", {"id": "wire", "from_id": "r", "from_pin": "b",
+                "to_id": "c", "to_pin": "a"}, 100)
+            tutor.execution.expect(Segment("A connection.", (wire,)))
+            tutor.execution.report(wire, ExecutionOutcome("failed", "missing_endpoint"))
+            image = Image.new("RGB", (100, 80), "white")
+            encoded = BytesIO()
+            image.save(encoded, "PNG")
+            original = Screenshot(Frame("fixture", "test", image.size, (0, 0, 100, 80),
+                                        (0, 0, 100, 80)), image.size, encoded.getvalue(), "available",
+                                  signature(image))
+            requests = []
+
+            def transport(payload):
+                requests.append(payload)
+                return {"choices": [{"message": {"content": json.dumps({"segments": [{
+                    "speech": "Here is the wire.", "actions": [{"tool": "connect", "surface": "whiteboard",
+                    "anchor": "wire", "duration_ms": 100, "args": wire.args}]}]})}}]}
+
+            def play(_):
+                job = Playback()
+                job.finished.set()
+                return job
+
+            tutor.timeline.play = play
+            tutor.repair_source = (Gemini("fixture-key", transport, model="gemini-3.5-flash-lite"),
+                                   original, overlay, None, ("fixture", image.size, (0, 0, 100, 80)),
+                                   "", TurnBudget())
+            try:
+                tutor.idle()
+                self.wait_for(lambda: tutor.execution.status() == "complete" and not tutor.timeline.active)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(tutor.board.canvas.scene.objects["r"], a)
+                self.assertEqual(tutor.board.canvas.scene.objects["c"], b)
+                self.assertEqual(tutor.board.canvas.scene.objects["wire"].ends, ("r", "b", "c", "a"))
             finally:
                 tutor.stop()
                 tutor.timer.stop()

@@ -1,8 +1,10 @@
 from collections import deque
+from dataclasses import replace
 import re
 from time import monotonic
 
 from .diagnostics import visual_trace
+from .execution import ExecutionOutcome
 
 DEFER_DRAWING = object()
 
@@ -11,7 +13,7 @@ class Timeline:
     """A single clock drives visuals and advances only when the current speech is done."""
 
     def __init__(self, play, begin, update, finish, caption, record, idle, clock=monotonic,
-                 unresolved=None):
+                 unresolved=None, outcome=None, precheck=None):
         self.play = play
         self.begin = begin
         self.update = update
@@ -21,6 +23,8 @@ class Timeline:
         self.idle = idle
         self.clock = clock
         self.unresolved = unresolved
+        self.outcome = outcome
+        self.precheck = precheck
         self.pending = deque()
         self.segment = None
         self.playback = None
@@ -33,6 +37,15 @@ class Timeline:
         self.active = False
         self.streaming = False
         self.reported_error = ""
+        self.interrupted = False
+
+    def report(self, action, result, during_speech=False):
+        if self.outcome:
+            self.outcome(action, result)
+            if during_speech and result.status == "failed" and self.playback and not self.interrupted:
+                self.interrupted = True
+                self.playback.cancelled.set()
+                self.caption("Part of this visual couldn’t be shown.", "")
 
     def start(self, segments, streaming=False):
         self.stop()
@@ -74,11 +87,25 @@ class Timeline:
                 if self.unresolved:
                     for action in self.deferred:
                         self.unresolved(action)
+                for action in self.deferred:
+                    self.report(action, ExecutionOutcome("failed", "missing_endpoint"))
                 self.deferred.clear()
                 self.active = False
                 self.idle()
                 return
             self.segment = self.pending.popleft()
+            self.interrupted = False
+            if self.precheck:
+                viable = []
+                for action in self.segment.actions:
+                    reason = self.precheck(action)
+                    if reason:
+                        self.report(action, ExecutionOutcome("failed", reason))
+                    else:
+                        viable.append(action)
+                if len(viable) != len(self.segment.actions):
+                    speech = "I can show part of this." if viable else "I couldn’t place that mark safely."
+                    self.segment = replace(self.segment, speech=speech, actions=tuple(viable))
             self.requested = now
             self.playback = self.play(self.segment.speech)
             self.reported_error = ""
@@ -125,6 +152,8 @@ class Timeline:
                 self.deferred.append(action)
             elif handle is not None:
                 self.running.append((action, handle, now))
+            elif action.tool != "set_surface":
+                self.report(action, ExecutionOutcome("failed", "begin_failed"), during_speech=True)
         if self.deferred and self.running:
             deferred, self.deferred = self.deferred, []
             for action in deferred:
@@ -133,14 +162,18 @@ class Timeline:
                     self.deferred.append(action)
                 elif handle is not None:
                     self.running.append((action, handle, now))
+                else:
+                    self.report(action, ExecutionOutcome("failed", "deferred_begin_failed"), during_speech=True)
         for action, handle, activated in self.running[:]:
             progress = min(1.0, (now-activated)*1000/max(1, action.duration))
             if progress >= 1:
-                if self.finish(handle, True) is not False:
+                result = self.finish(handle, True)
+                if result is not False:
                     self.running.remove((action, handle, activated))
+                    self.report(action, result or ExecutionOutcome("committed"), during_speech=True)
             else:
                 self.update(handle, progress)
-        if self.playback.finished.is_set() and self.playback.error != self.reported_error:
+        if not self.interrupted and self.playback.finished.is_set() and self.playback.error != self.reported_error:
             self.caption(self.segment.speech, self.playback.error)
             self.reported_error = self.playback.error
         using_captions = bool(self.playback.error)
@@ -149,5 +182,9 @@ class Timeline:
         if speech_done and not self.running:
             if self.scheduled or self.delayed:
                 return
-            self.record(self.segment.speech, True)
+            if self.interrupted:
+                if self.playback.spoken:
+                    self.record(self.playback.spoken, False)
+            else:
+                self.record(self.segment.speech, True)
             self.segment = self.playback = self.started = None

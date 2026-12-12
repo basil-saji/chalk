@@ -17,8 +17,9 @@ from . import capture, speech, windows
 from .controls import FLOAT_STYLE, Panel
 from .diagnostics import log, log_path, visual_trace
 from .drawing import Canvas, bounds, fit_board_text, text_layout
-from .model import BOARD_SIZE, Object, prepare
-from .teacher import GEMINI_MODELS, PROVIDERS, Cancelled, Mock, check_cancel, make_provider
+from .execution import ExecutionOutcome, VisualExecution
+from .model import BOARD_SIZE, Object, bbox, prepare
+from .teacher import GEMINI_MODELS, PROVIDERS, Cancelled, Mock, TurnBudget, check_cancel, make_provider
 from .visual_plan import validation_reason
 from .timeline import DEFER_DRAWING, Timeline
 
@@ -453,6 +454,7 @@ class Tutor(QObject):
         self.ink_baseline = {}
         self.sources = {}
         self.watching = False
+        self.prewarming = False
         self.capture_pending = False
         self.queued_question = ""
         self.turn_image = None
@@ -464,12 +466,21 @@ class Tutor(QObject):
         self.submitted_at = None
         self.ocr_status = ""
         self.frames = {}
+        self.execution = VisualExecution()
+        self.repair_source = None
+        self.last_visual_failure = ""
         self.completed = []
         self.history = self.load_json("history", [])
         self.cancel = Event()
         self.released = Event()
         self.listen_job = None
         self.panel = Panel(self, diagnostic, TOP)
+        self.prepare_timer = QTimer(self)
+        self.prepare_timer.setSingleShot(True)
+        self.prepare_timer.setInterval(180)
+        self.prepare_timer.timeout.connect(self.prepare_context)
+        self.panel.question.textEdited.connect(lambda text: self.prepare_timer.start()
+                                               if text.strip() else self.prepare_timer.stop())
         self.board = Board(self)
         for entry in self.load_json("board", []):
             # JSON arrays restore tuple-valued vector fields used by the renderer.
@@ -488,8 +499,8 @@ class Tutor(QObject):
         app.screenRemoved.connect(self.remove_screen)
         self.apply_ink(self.board.canvas)
         self.timeline = Timeline(self.play, self.begin_action, self.update_action, self.finish_action,
-                                 self.caption, self.record, self.idle,
-                                 unresolved=lambda action: self.skip_visual(action, "missing_terminal_object"))
+                                 self.caption, self.record, self.idle, outcome=self.visual_outcome,
+                                 precheck=self.precheck_visual)
         self.timer = QTimer(self)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self.timeline.tick)
@@ -620,6 +631,7 @@ class Tutor(QObject):
 
     def listen(self):
         self.stop()
+        self.prepare_context()
         self.panel.set_state("Starting mic…")
         self.released = Event()
         self.listen_job = job = Event()
@@ -653,6 +665,7 @@ class Tutor(QObject):
             self.ask(question)
 
     def stop(self):
+        self.prepare_timer.stop()
         self.cancel.set()
         self.queued_question = ""
         if self.listen_job:
@@ -665,6 +678,8 @@ class Tutor(QObject):
         self.visual_notice = ""
         self.teaching_error = ""
         self.drawings_completed = 0
+        self.execution = VisualExecution()
+        self.repair_source = None
         self.clear_focus()
         self.frames.clear()
         self.panel.set_state("Idle")
@@ -703,11 +718,51 @@ class Tutor(QObject):
             "student_annotations": student, "cursor": normal(*cursor) if cursor else None,
             "recent_actions": self.completed[-20:],
             "whiteboard": [{key: getattr(o, key) if key != "label" else o.label[:160] for key in board_keys}
-                           for o in list(self.board.canvas.scene.objects.values())[-64:]],
+                           for o in self.board.canvas.scene.objects.values()],
             "overlay": [{key: getattr(o, key) for key in (*board_keys, "capture_id")}
                         for o in list(overlay.scene.objects.values())[-48:]
                         if o.owner == "teacher" and overlay.visible(o)],
         }
+
+    def prepare_context(self):
+        if (self.provider == "mock" or not self.key or self.prewarming or self.capture_pending
+                or self.timeline.active):
+            return
+        overlay = self.current_overlay()
+        if not overlay or any(widget.isVisible() and not getattr(widget, "excluded", False)
+                              for widget in (self.panel, self.board, *self.overlays.values())):
+            return
+        metrics = overlay.screen_ref.name(), (overlay.width(), overlay.height()), overlay.pixel_rect()
+        language, square = self.language, self.provider == "subq"
+        selection = self.context(overlay, "", metrics[1])["selection"]
+        self.prewarming = True
+
+        def prepare_locally():
+            raw = capture.grab(metrics[2])
+            shot = capture.analyze(raw, *metrics, language=language)
+            shots = [shot]
+            region = self.selection_crop(selection)
+            if region:
+                shots.append(capture.analyze(raw, *metrics, crop=region, language=language,
+                                             fingerprint=shot.fingerprint))
+            for shot in shots:
+                _ = shot.square_media if square else shot.aspect_media
+
+        def done(_):
+            self.prewarming = False
+
+        self.worker(prepare_locally, done, done)
+
+    @staticmethod
+    def selection_crop(selection):
+        if selection:
+            try:
+                region = bbox(selection)
+                if (region[2]-region[0])*(region[3]-region[1]) < 650_000:
+                    return region
+            except ValueError:
+                return None
+        return None
 
     def ask(self, question):
         if self.capture_pending:
@@ -730,6 +785,7 @@ class Tutor(QObject):
             self.panel.question.setText(question)
             return
         provider = make_provider(self.provider, self.key, self.gemini_model)
+        turn_budget = TurnBudget()
         log.info("tutor request_started provider=%s", self.provider)
         self.submitted_at = monotonic()
         self.panel.set_state("Processing")
@@ -774,11 +830,26 @@ class Tutor(QObject):
                 return
             overlay.capture_epoch += 1
             self.samples[overlay] = capture.signature(raw)
+            self_signature = self.samples[overlay]
+            ink_source = self.ink_baseline.get(overlay)
+            if ink_source is not None:
+                if context["selection"] and capture.changed(ink_source, self_signature, context["selection"]):
+                    context["selection"] = None
+                clean_ink = []
+                for item in context["student_annotations"]:
+                    if not item["points"]:
+                        continue
+                    xs, ys = zip(*item["points"])
+                    region = (max(0, min(xs)-4), max(0, min(ys)-4),
+                              min(1000, max(xs)+4), min(1000, max(ys)+4))
+                    if not capture.changed(ink_source, self_signature, region):
+                        clean_ink.append(item)
+                context["student_annotations"] = clean_ink
             self.turn_image = (overlay, self.samples[overlay], source_window, cancel)
 
             def teach():
                 start = monotonic()
-                original = capture.analyze(raw, *metrics, language=language)
+                original = capture.analyze(raw, *metrics, language=language, fingerprint=self_signature)
                 log.info("capture ready width=%d height=%d ocr_available=%s ocr_entries=%d elapsed_ms=%d",
                          *original.size, original.ocr_status == "available", len(original.frame.ocr),
                          (monotonic()-start)*1000)
@@ -794,8 +865,29 @@ class Tutor(QObject):
                     return capture.analyze(latest, *metrics, crop=region, language=language)
 
                 if not isinstance(provider, Mock):
-                    return provider.teach(context, original, crop, cancel, on_segment=lambda segment, frames:
-                        self.dispatch.emit(lambda: self.stream_segment(segment, frames, cancel)))
+                    selected = None
+                    region = self.selection_crop(context.get("selection"))
+                    if region:
+                        try:
+                            selected = capture.analyze(raw, *metrics, crop=region, language=language,
+                                                       fingerprint=self_signature)
+                        except (ValueError, OSError):
+                            pass
+
+                    def ready_for_repair():
+                        if self.cancel is cancel and not cancel.is_set():
+                            self.repair_source = provider, original, overlay, source_window, metrics, language, turn_budget
+
+                    self.dispatch.emit(ready_for_repair)
+                    result = provider.teach(context, original, crop, cancel, on_segment=lambda segment, frames:
+                        self.dispatch.emit(lambda: self.stream_segment(segment, frames, cancel)),
+                        turn_budget=turn_budget, selected_image=selected)
+                    issues = provider.last_issues
+                    def plan_issues():
+                        if self.cancel is cancel and not cancel.is_set():
+                            self.execution.plan_issues += issues
+                    self.dispatch.emit(plan_issues)
+                    return result
                 return provider.teach(context, original, crop, cancel)
 
             self.worker(teach, lambda result: self.plan_ready(result, cancel),
@@ -823,17 +915,20 @@ class Tutor(QObject):
                  len(plan), len(self.frames), sum(a.surface == "overlay" for a in actions),
                  sum(a.surface != "overlay" for a in actions), rejected)
         if rejected:
-            self.visual_notice = "Chalk couldn’t produce a usable drawing for this explanation."
+            log.info("teaching plan had rejected instructions; outstanding=%d", self.execution.plan_issues)
         self.panel.set_state("Teaching")
         if self.timeline.streaming:
             self.timeline.streaming = False
         else:
+            for segment in plan:
+                self.execution.expect(segment)
             self.timeline.start(plan)
 
     def stream_segment(self, segment, frames, cancel):
         if cancel.is_set() or self.cancel is not cancel:
             return
         self.frames = frames
+        self.execution.expect(segment)
         if not self.timeline.streaming:
             self.panel.set_state("Teaching")
             self.timeline.start((), streaming=True)
@@ -870,12 +965,94 @@ class Tutor(QObject):
         self.persist_history()
 
     def idle(self):
+        self.execution.verify_scene()
+        if self.repair_source and self.execution.missing() and self.repair_visuals():
+            return
         self.panel.set_state("Idle")
         self.turn_image = None
-        notice = self.teaching_error or (self.visual_notice if not self.drawings_completed else "")
+        status = self.execution.status()
+        log.info("visual execution status=%s planned=%d missing=%d plan_issues=%d",
+                 status, len(self.execution.expected), len(self.execution.missing()), self.execution.plan_issues)
+        visual_notice = self.execution.notice() if self.execution.expected or self.execution.plan_issues else self.visual_notice
+        if status == "complete" and len(self.execution.expected) > 1:
+            visual_notice = "All planned visual actions were placed."
+        notice = "\n".join(filter(None, (visual_notice, self.teaching_error)))
         if notice:
             narration = self.panel.caption.text()
             self.panel.show_caption(f"{narration}\n{notice}" if narration else notice)
+
+    def repair_visuals(self):
+        provider, original, overlay, source_window, metrics, language, turn_budget = self.repair_source
+        self.repair_source = None
+        missing = self.execution.missing()
+        cancel = self.cancel
+        if not turn_budget.available(2) or cancel.is_set() or overlay not in self.overlays.values():
+            return False
+        screen_ok = ((windows.foreground() or self.external) == source_window and source_window
+                     and all(not widget.isVisible() or getattr(widget, "excluded", False)
+                             for widget in (self.panel, self.board, *self.overlays.values())))
+        targets = [(action, result) for action, result in missing if action.surface != "overlay" or screen_ok]
+        if not targets:
+            return False
+        screen_needed = any(action.surface == "overlay" for action, _ in targets)
+        context = self.context(overlay, self.history[-1]["text"] if self.history else "",
+                               (overlay.width(), overlay.height()))
+        # Record only failed IDs and current scene contents. Old overlay coordinates are never reused.
+        context["execution_repair"] = {
+            "instruction": "Correct only the failed visual actions using the same IDs and tools. "
+                           "Keep completed drawings. Locate screen targets anew in the fresh source. "
+                           "If the target is gone, leave it unmarked. Speak only about the correction.",
+            "failed": [{"tool": action.tool, "id": action.args.get("id"), "surface": action.surface,
+                        "reason": result.reason} for action, result in targets[:8]],
+        }
+        context["screen_marks_available"] = bool(screen_needed)
+        if screen_needed:
+            self.turn_image = None
+        context["question"] = next((item["text"] for item in reversed(self.history)
+                                    if item["role"] == "student"), "")
+        context.pop("overlay", None)
+        context.pop("selection", None)
+        context.pop("cursor", None)
+        allowed = {VisualExecution.key(action) for action, _ in targets[:8]}
+        self.panel.set_state("Processing")
+
+        def work():
+            check_cancel(cancel)
+            fresh = original
+            if screen_needed:
+                raw = capture.grab(metrics[2])
+                if (windows.foreground() or self.external) != source_window:
+                    raise ValueError("The study window changed before Chalk could recover the annotation.")
+                fresh = capture.analyze(raw, *metrics, language=language)
+
+                def install_source():
+                    if (self.cancel is cancel and not cancel.is_set()
+                            and (windows.foreground() or self.external) == source_window):
+                        overlay.capture_epoch += 1
+                        self.samples[overlay] = fresh.fingerprint
+                        self.turn_image = (overlay, fresh.fingerprint, source_window, cancel)
+
+                self.dispatch.emit(install_source)
+
+            def deliver(segment, frames):
+                actions = tuple(action for action in segment.actions if VisualExecution.key(action) in allowed)
+                if actions:
+                    chosen = replace(segment, actions=actions, speech="Here is the visual correction.")
+                    self.dispatch.emit(lambda: self.stream_segment(chosen, frames, cancel))
+
+            return provider.teach(context, fresh, None, cancel, on_segment=deliver,
+                                  turn_budget=turn_budget, execution=True)
+
+        def done(_):
+            if self.cancel is not cancel or cancel.is_set():
+                return
+            if self.timeline.active:
+                self.timeline.streaming = False
+            else:
+                self.idle()
+
+        self.worker(work, done, done)
+        return True
 
     def clear_focus(self):
         for overlay in self.overlays.values():
@@ -887,6 +1064,33 @@ class Tutor(QObject):
         log.warning("visual skipped tool=%s surface=%s reason=%s", action.tool, action.surface, reason)
         visual_trace("skipped", action, reason=reason)
         self.visual_notice = notice
+        self.last_visual_failure = reason
+
+    def visual_outcome(self, action, outcome):
+        if outcome.reason in ("begin_failed", "deferred_begin_failed") and self.last_visual_failure:
+            outcome = replace(outcome, reason=self.last_visual_failure)
+        self.execution.report(action, outcome)
+        if outcome.status == "failed":
+            visual_trace("execution_failed", action, reason=outcome.reason)
+
+    def precheck_visual(self, action):
+        if action.surface != "overlay" or action.tool in ("set_surface", "write", "write_math", "write_code",
+                                                           "connect", "animate", "erase", "transform"):
+            return ""
+        if not self.turn_image:
+            return "source_unavailable"
+        canvas, baseline, foreground, _ = self.turn_image
+        frame = self.frames.get(action.args.get("capture_id"))
+        if (not frame or canvas.pixel_rect() != frame.pixels or (canvas.width(), canvas.height()) != frame.logical_size
+                or foreground != (windows.foreground() or self.external)):
+            return "screen_changed"
+        try:
+            obj = prepare(action, canvas.scene.objects, self.frames)
+            if capture.changed(baseline, self.samples.get(canvas, baseline), self.normal_bounds(canvas, obj)):
+                return "target_changed"
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            return validation_reason(exc)
+        return ""
 
     def blocked_overlay(self, action, reason, notice=None):
         if action.tool in ("write_code", "write", "write_math"):
@@ -902,6 +1106,7 @@ class Tutor(QObject):
         return None
 
     def begin_action(self, action):
+        self.last_visual_failure = ""
         overlay = action.surface == "overlay"
         try:
             if overlay and not self.turn_image:
@@ -1013,7 +1218,7 @@ class Tutor(QObject):
     def finish_action(self, handle, commit):
         canvas, obj, tool = handle
         if canvas not in (self.board.canvas, *self.overlays.values()):
-            return
+            return ExecutionOutcome("failed", "surface_removed")
         objects = canvas.scene.objects
         if commit and obj.ends and any(key not in objects and key in canvas.preview for key in obj.ends[::2]):
             # The wire may finish animating before its newly drawn components finish.
@@ -1037,13 +1242,17 @@ class Tutor(QObject):
             visual_trace("committed", rect=obj.rect)
             if canvas is self.board.canvas:
                 self.save_board()
+            outcome = ExecutionOutcome("committed", evidence=(canvas, obj))
         elif commit:
             self.visual_notice = "The target changed before Chalk could finish drawing."
             log.warning("visual dropped tool=%s reason=target_changed", tool)
             visual_trace("dropped", reason="Target changed before commit", rect=obj.rect)
+            outcome = ExecutionOutcome("failed", "target_or_dependency_changed")
         else:
             visual_trace("cancelled", rect=obj.rect)
+            outcome = ExecutionOutcome("cancelled")
         canvas.update()
+        return outcome
 
     def normal_bounds(self, canvas, obj):
         from PySide6.QtGui import QTransform

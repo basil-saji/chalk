@@ -22,13 +22,16 @@ def typed_schema(schema):
     target = record({"type": text, "coordinate_space": text, "bbox": array(numeric), "quote": text,
                      "ids": array(text)}, ("type",))
     params = dict.fromkeys(("id", "kind", "label", "text", "capture_id",
-                            "coordinate_space", "color", "style", "function", "layout"), text)
+                            "coordinate_space", "color", "style", "function", "layout",
+                            "topology", "initial_state"), text)
     params.update(dict.fromkeys(("width", "opacity", "page", "rotation"), numeric))
-    params.update(dict.fromkeys(("arrow", "focus"), {"type": "boolean"}))
+    params.update(dict.fromkeys(("arrow", "focus", "deterministic"), {"type": "boolean"}))
     params.update(dict.fromkeys(("bbox", "coefficients", "domain", "range"), array(numeric)))
     ends = ("from_id", "from_pin", "to_id", "to_pin")
     params.update(target=target, destination=target, points=array(array(numeric)), rows=array(array(text)),
                   connection=record(dict.fromkeys(ends, text), ends),
+                  division=record({"input": text, "output": text, "ratio": numeric},
+                                  ("input", "output", "ratio")),
                   nodes=array(record({"id": text, "kind": text, "label": text}, ("id",))),
                   edges=array(record(dict.fromkeys(("from_id", "to_id", "from_pin", "to_pin", "label"), text),
                                      ("from_id", "to_id"))),

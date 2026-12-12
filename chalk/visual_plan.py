@@ -19,6 +19,19 @@ REQUIRED = {
 }
 
 
+class AwaitingEndpoint(ValueError):
+    pass
+
+
+def exact_text_mark(question):
+    match = re.fullmatch(
+        r'\s*(?:please\s+)?(highlight|underline|circle)(?:\s+(?:just|only))?'
+        r'(?:\s+(?:the\s+)?(?:word|line|sentence|phrase|paragraph))?\s*'
+        r'["“]([^"”]{1,180})["”](?:\s+on\s+(?:the\s+)?screen)?[.!?]?\s*',
+        question, re.IGNORECASE)
+    return (match[1].lower(), match[2]) if match else None
+
+
 def component_name(value, choices):
     if not isinstance(value, str):
         return None
@@ -62,6 +75,7 @@ class VisualPlan:
         self.scenes = {True: {}, False: {}}
         self.accepted = 0
         self.failures = []
+        self.pending = []
         self.handles = {True: set(), False: set()}
         self.question = context.get("question", "")
         for overlay, collection in ((True, "overlay"), (False, "whiteboard")):
@@ -75,12 +89,17 @@ class VisualPlan:
         if self.main_capture is None:
             self.main_capture = next(iter(frames), None)
         actions = []
-        for original in sorted(segment.actions, key=lambda action: action.tool == "connect"):
+        pending, self.pending = self.pending, []
+        candidates = [*segment.actions, *pending]
+        for original in sorted(candidates, key=lambda action: action.tool == "connect"):
             overlay = original.surface == "overlay"
             objects = self.scenes[overlay].copy()
             issued = self.handles[overlay].copy()
             try:
                 args = dict(original.args)
+                if original.tool == "draw_circuit" and re.search(
+                        r"\bclosed (?:loop|return path|circuit)\b", self.question, re.IGNORECASE):
+                    args["topology"] = "closed_loop"
                 if overlay and original.tool != "set_surface":
                     if not self.screen_available:
                         raise ValueError("Screen source unavailable")
@@ -107,7 +126,7 @@ class VisualPlan:
                             if len(same) == 1:
                                 reference = args[object_key] = same[0]
                         if reference not in objects:
-                            raise ValueError(f"Connection {object_key} does not reference an existing object")
+                            raise AwaitingEndpoint(f"Connection {object_key} does not reference an existing object")
                         terminals = TERMINALS.get(objects[reference].kind, {})
                         if pin_key not in args and len(terminals) == 1:
                             args[pin_key] = next(iter(terminals))
@@ -128,7 +147,7 @@ class VisualPlan:
                                 pass
                             else:
                                 args["target"] = target
-                action = replace(original, args=args)
+                action = replace(original, args=args, anchor="" if original in pending else original.anchor)
                 if args != original.args:
                     visual_trace("normalised", action)
                 expanded = compile_diagram(action, frames) if action.tool in DIAGRAM_TOOLS else (action,)
@@ -146,6 +165,9 @@ class VisualPlan:
                         objects[key] = obj
                         issued.add(key)
                     visual_trace("validated", step, rect=obj.rect if obj else None)
+            except AwaitingEndpoint:
+                self.pending.append(original)
+                continue
             except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                 reason = validation_reason(exc)
                 visual_trace("validation_rejected", original, reason=reason)
@@ -155,6 +177,18 @@ class VisualPlan:
             self.scenes[overlay], self.handles[overlay] = objects, issued
             actions.extend(expanded)
             self.accepted += sum(step.tool != "set_surface" for step in expanded)
+            self.failures = [failure for failure in self.failures if (
+                failure["tool"], failure["surface"], failure["action"].get("id")) != (
+                    original.tool, original.surface, original.args.get("id"))]
         if not actions:
             visual_trace("speech_only")
         return replace(segment, actions=tuple(actions))
+
+    def finalize(self):
+        for action in self.pending:
+            self.failures.append({"tool": action.tool, "surface": action.surface,
+                                  "reason": "Connection endpoint did not appear in the plan",
+                                  "action": action.args})
+        count = len(self.pending)
+        self.pending.clear()
+        return count

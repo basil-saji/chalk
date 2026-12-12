@@ -6,6 +6,67 @@ import math
 from .model import Action, TERMINALS, bbox, identifier, number, screen_box, string, vector
 
 
+def verify_topology(kind, args, nodes, edges):
+    graph = defaultdict(set)
+    reverse = defaultdict(set)
+    transition = {}
+    for edge in edges:
+        source, dest = edge["from_id"], edge["to_id"]
+        graph[source].add(dest)
+        reverse[dest].add(source)
+        label = edge.get("label", "").strip().casefold()
+        if args.get("deterministic") and kind == "draw_state_machine" and label:
+            if transition.setdefault((source, label), dest) != dest:
+                raise ValueError("FSM has conflicting destinations for the same transition")
+
+    def visit(start, directed):
+        seen, queue = set(), [start]
+        while queue:
+            node = queue.pop()
+            if node not in seen:
+                seen.add(node)
+                queue.extend(graph[node] if directed else graph[node] | reverse[node])
+        return seen
+
+    if kind == "draw_state_machine" and args.get("initial_state"):
+        start = args["initial_state"]
+        if start not in nodes or visit(start, True) != set(nodes):
+            raise ValueError("FSM states must be reachable from the declared initial state")
+    if kind == "draw_circuit" and args.get("topology") == "closed_loop":
+        active = {node["id"] for node in args["nodes"] if node["kind"] != "ground"}
+        # A two-terminal circuit can also have two different wires between the same pair.
+        pins = defaultdict(set)
+        for edge in edges:
+            source, dest = edge["from_id"], edge["to_id"]
+            if source in active and dest in active:
+                pins[source].add(edge.get("from_pin"))
+                pins[dest].add(edge.get("to_pin"))
+        if (len(active) < 2 or any(len(pins[key]-{None}) < 2 for key in active)
+                or not active <= visit(next(iter(active)), False)):
+            raise ValueError("A closed circuit needs a connected return path through the component terminals")
+
+
+def verify_division(signals, division):
+    if not division:
+        return
+    named = {signal["label"]: signal["states"] for signal in signals}
+    source, output = named[division["input"]], named[division["output"]]
+    divisor = number(division["ratio"], 2, 32)
+    if divisor != int(divisor):
+        raise ValueError("Clock division ratio must be an integer")
+
+    def rising(levels):
+        return [i for i, (a, b) in enumerate(zip(levels, levels[1:]), 1) if a == 0 and b == 1]
+
+    before, after = rising(source), rising(output)
+    if any(edge not in before for edge in after):
+        raise ValueError("Divided clock rising edges must align with input rising edges")
+    if len(after) < 2 and len(before) >= 2*divisor:
+        raise ValueError("Divided clock has too few rising edges for its declared ratio")
+    if any(before.index(b)-before.index(a) != divisor for a, b in zip(after, after[1:])):
+        raise ValueError("Waveforms do not show the declared clock division ratio")
+
+
 def compile_diagram(action, frames):
     args = action.args
     base = identifier(args["id"])
@@ -58,6 +119,7 @@ def compile_diagram(action, frames):
             points = [[j*1000/count, (1-number(level, 0, 1))*1000] for j, level in enumerate(levels)]
             points.append([1000, points[-1][1]])
             add("draw_waveform", f"wave{i}", (.28, y+.23*height, .98, y+.77*height), points=points)
+        verify_division(signals, args.get("division"))
     elif action.tool == "draw_function_graph":
         start, end = vector(args.get("domain", [-5, 5]), 2, -100, 100)
         if start >= end:
@@ -110,6 +172,7 @@ def compile_diagram(action, frames):
             # Input order provides a stable cycle break for feedback paths.
             if order[source] < order[dest]:
                 forward[source].append(dest)
+        verify_topology(action.tool, args, ids, edges)
         for key in ids:
             for dest in forward[key]:
                 ranks[dest] = min(4, max(ranks[dest], ranks[key]+1))

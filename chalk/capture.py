@@ -1,8 +1,16 @@
 import asyncio
+import atexit
+import base64
+from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import cached_property
+from hashlib import blake2b
 import io
 from itertools import batched
 from math import ceil
+from queue import Queue
+from threading import Lock, Thread
 import uuid
 
 from PIL import Image, ImageChops
@@ -10,13 +18,53 @@ from PIL import Image, ImageChops
 from .model import Frame, box_map, union
 
 
+_ocr_work = Queue()
+_ocr_lock = Lock()
+_ocr_thread = None
+_ocr_loop = None
+_ocr_engines = {}
+_processed = OrderedDict()
+
+
 @dataclass(frozen=True)
 class Screenshot:
     frame: Frame
     size: tuple
-    png: bytes
+    png: bytes | None
     ocr_status: str
     fingerprint: Image.Image
+    raster: Image.Image | None = None
+
+    @cached_property
+    def png_bytes(self):
+        if self.png is not None:
+            return self.png
+        stream = io.BytesIO()
+        self.raster.save(stream, "PNG")
+        return stream.getvalue()
+
+    @cached_property
+    def aspect_media(self):
+        if self.raster is None:
+            return self.size, "data:image/png;base64," + base64.b64encode(self.png_bytes).decode("ascii")
+        return self._jpeg(self.raster)
+
+    @cached_property
+    def square_media(self):
+        # Savant sometimes gives image pixels as normalized values. Keep the now-identical scales.
+        if self.raster is None:
+            with Image.open(io.BytesIO(self.png_bytes)) as source:
+                square = source.resize((1000, 1000), Image.Resampling.BICUBIC)
+        else:
+            square = self.raster.resize((1000, 1000), Image.Resampling.BICUBIC)
+        return self._jpeg(square)
+
+    @staticmethod
+    def _jpeg(image):
+        stream = io.BytesIO()
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        rgb.save(stream, "JPEG", quality=91, subsampling=0)
+        return image.size, "data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
 
 
 def grab(pixels, include_layered=True):
@@ -65,8 +113,56 @@ def changed(original, current, region=None):
                               delta.width * delta.height * (.09 if region else .025))
 
 
-def analyze(image, monitor, logical_size, pixels, crop=None, language=""):
-    fingerprint = signature(image)
+def analyze(image, monitor, logical_size, pixels, crop=None, language="", fingerprint=None):
+    return on_ocr_thread(_analyze, image, monitor, logical_size, pixels,
+                         tuple(crop) if crop is not None else None, language, fingerprint)
+
+
+def on_ocr_thread(task, *args):
+    global _ocr_thread
+    future = Future()
+    with _ocr_lock:
+        if _ocr_thread is None:
+            _ocr_thread = Thread(target=_ocr_worker, name="chalk-ocr", daemon=True)
+            _ocr_thread.start()
+        _ocr_work.put((future, task, args))
+    return future.result()
+
+
+def _ocr_worker():
+    global _ocr_loop
+    while (work := _ocr_work.get()) is not None:
+        future, task, args = work
+        try:
+            future.set_result(task(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+    _processed.clear()
+    _ocr_engines.clear()
+    if _ocr_loop is not None:
+        from winrt.runtime import uninit_apartment
+
+        _ocr_loop.close()
+        _ocr_loop = None
+        uninit_apartment()
+
+
+@atexit.register
+def _stop_ocr():
+    if _ocr_thread is not None:
+        _ocr_work.put(None)
+        _ocr_thread.join(timeout=2)
+
+
+def _analyze(image, monitor, logical_size, pixels, crop, language, fingerprint):
+    # A perceptual match is unsuitable for reusing OCR coordinates. Exact bits and
+    # display geometry must match, including the monitor and any crop.
+    digest = blake2b(image.tobytes(), digest_size=16).digest()
+    key = (digest, image.size, image.mode, monitor, logical_size, pixels, crop, language)
+    if key in _processed:
+        _processed.move_to_end(key)
+        return _processed[key]
+    fingerprint = fingerprint if fingerprint is not None else signature(image)
     region = (0, 0, *logical_size)
     if crop is not None:
         a, b, c, d = box_map(crop, (0, 0, *image.size))
@@ -82,27 +178,36 @@ def analyze(image, monitor, logical_size, pixels, crop=None, language=""):
             image = image.resize((round(image.width*factor), round(image.height*factor)),
                                  Image.Resampling.LANCZOS)
     try:
-        words = run_ocr(image, language)
+        words = _run_ocr(image, language)
         status = "available"
     except Exception as exc:
         words = ()
         status = f"OCR unavailable ({str(exc)[:140]}). Use visual grounding or speech."
-    sent = image.copy()
-    sent.thumbnail((2400, 1800), Image.Resampling.LANCZOS)
-    output = io.BytesIO()
-    sent.save(output, format="PNG")
+    sent = image
+    if image.width > 2400 or image.height > 1800:
+        sent = image.copy()
+        sent.thumbnail((2400, 1800), Image.Resampling.LANCZOS)
     frame = Frame("c"+uuid.uuid4().hex, monitor, logical_size, pixels, region, words)
-    return Screenshot(frame, sent.size, output.getvalue(), status, fingerprint)
+    shot = Screenshot(frame, sent.size, None, status, fingerprint, sent)
+    if status == "available":
+        _processed[key] = shot
+        while len(_processed) > 6:
+            _processed.popitem(last=False)
+    return shot
 
 
 def run_ocr(image, language=""):
-    from winrt.runtime import MTA, init_apartment, uninit_apartment
+    return on_ocr_thread(_run_ocr, image, language)
 
-    init_apartment(MTA)
-    try:
-        return asyncio.run(_ocr(image, language))
-    finally:
-        uninit_apartment()
+
+def _run_ocr(image, language):
+    global _ocr_loop
+    if _ocr_loop is None:
+        from winrt.runtime import MTA, init_apartment
+
+        init_apartment(MTA)
+        _ocr_loop = asyncio.new_event_loop()
+    return _ocr_loop.run_until_complete(_ocr(image, language))
 
 
 async def _ocr(image, language):
@@ -114,14 +219,23 @@ async def _ocr(image, language):
     import winrt.windows.foundation
     import winrt.windows.foundation.collections
 
-    engine = (OcrEngine.try_create_from_language(Language(language)) if language else
-              OcrEngine.try_create_from_user_profile_languages())
+    engine = _ocr_engines.get(language)
+    if engine is None:
+        engine = (OcrEngine.try_create_from_language(Language(language)) if language else
+                  OcrEngine.try_create_from_user_profile_languages())
     if engine is None:
         raise RuntimeError("Install a Windows OCR language pack and check your language settings")
-    image = image.copy()
-    image.thumbnail((OcrEngine.max_image_dimension,) * 2)
+    if len(_ocr_engines) >= 4 and language not in _ocr_engines:
+        _ocr_engines.pop(next(iter(_ocr_engines)))
+    _ocr_engines[language] = engine
+    if max(image.size) > OcrEngine.max_image_dimension:
+        image = image.copy()
+        image.thumbnail((OcrEngine.max_image_dimension,) * 2)
+    if image.mode != "RGB":
+        image = image.convert("RGB")
     writer = DataWriter()
-    writer.write_bytes(image.convert("RGBA").tobytes("raw", "BGRA"))
+    # The bitmap ignores alpha, so Pillow can pack BGR plus padding directly from RGB.
+    writer.write_bytes(image.tobytes("raw", "BGRX"))
     bitmap = SoftwareBitmap.create_copy_with_alpha_from_buffer(
         writer.detach_buffer(), BitmapPixelFormat.BGRA8, *image.size, BitmapAlphaMode.IGNORE)
     try:

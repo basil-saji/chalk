@@ -60,7 +60,7 @@ def study_probe(args, app):
         print(f"Capture {original.frame.id}, {original.size}, {original.ocr_status}")
         print(f"OCR: {len(original.frame.ocr)} words, lines and regions")
         if args.output:
-            args.output.write_bytes(original.png)
+            args.output.write_bytes(original.png_bytes)
             args.output.with_suffix(".json").write_text(
                 json.dumps(asdict(original.frame), ensure_ascii=False, indent=2), encoding="utf-8")
             print("Saved screenshot and OCR:", args.output.resolve())
