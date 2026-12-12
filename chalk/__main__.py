@@ -6,8 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
-from .diagnostics import log, log_path, start_logging
-from .teacher import PROVIDERS
+from .diagnostics import enable_visual_debug, log, log_path, start_logging
+from .teacher import GEMINI_MODELS, PROVIDERS, make_provider
 
 
 def audio_probe(output):
@@ -66,14 +66,15 @@ def study_probe(args, app):
             print("Saved screenshot and OCR:", args.output.resolve())
         if args.diagnose == "ai":
             selected = args.provider or "mock"
-            provider = PROVIDERS[selected]() if selected == "mock" else PROVIDERS[selected](windows.read_key(selected))
+            provider = make_provider(selected, windows.read_key(selected) if selected != "mock" else "",
+                                     args.gemini_model)
             print("Provider:", provider.name)
             context = {"question": args.question, "whiteboard": [], "selection": None}
             segments, frames, rejected = provider.teach(
                 context, original, lambda box: capture.analyze(raw if args.image else capture.grab(pixels),
                                                                *metrics, crop=box), Event())
             objects = {}
-            print("Rejected actions during parsing:", rejected)
+            print("Rejected actions during parsing or validation:", rejected)
             for segment in segments:
                 print(segment.speech)
                 for action in segment.actions:
@@ -93,8 +94,10 @@ def study_probe(args, app):
 
 def main():
     parser = argparse.ArgumentParser(description="Chalk Windows desktop tutor")
-    parser.add_argument("--diagnose", choices=("ui", "screen", "ai", "speech", "connection"))
+    parser.add_argument("--diagnose", choices=("ui", "screen", "ai", "speech", "connection", "visuals", "benchmark"))
     parser.add_argument("--provider", choices=tuple(PROVIDERS))
+    parser.add_argument("--gemini-model", choices=GEMINI_MODELS)
+    parser.add_argument("--visual-debug", action="store_true", help="Log sanitised visual-action traces")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--image", type=Path, help="Use an existing screenshot for a CLI diagnostic")
     parser.add_argument("--question", default='Highlight the line "The capacitor stores electrical energy."')
@@ -102,6 +105,8 @@ def main():
     if sys.platform != "win32":
         parser.error("Chalk's native application requires Windows.")
     logging_enabled = start_logging()
+    if args.visual_debug:
+        enable_visual_debug()
     if not logging_enabled:
         print("Chalk: the local diagnostic log could not be opened.", file=sys.stderr)
     log.info("app started mode=%s", args.diagnose or "desktop")
@@ -116,7 +121,7 @@ def main():
                 return 0
             selected = args.provider or "subq"
             key = read_key(selected) if args.provider else ""
-            print(PROVIDERS[selected](key).test_connection())
+            print(make_provider(selected, key, args.gemini_model).test_connection())
             return 0
         if args.diagnose == "speech":
             return audio_probe(args.output or Path("chalk-speech.wav"))
@@ -125,6 +130,14 @@ def main():
         app = QApplication([sys.argv[0]])
         if args.diagnose in ("screen", "ai"):
             return study_probe(args, app)
+        if args.diagnose == "visuals":
+            from .visual_probe import run
+
+            return run(app, args.output)
+        if args.diagnose == "benchmark":
+            from .benchmark import run
+
+            return run(args.provider, args.gemini_model, args.output)
         from .ui import DiagnosticSheet, Tutor
 
         app.setQuitOnLastWindowClosed(False)
@@ -132,7 +145,8 @@ def main():
         sheet = DiagnosticSheet() if diagnostic else None
         if sheet:
             sheet.show()
-        tutor = Tutor(app, diagnostic, args.provider or ("mock" if diagnostic else None))
+        tutor = Tutor(app, diagnostic, args.provider or ("mock" if diagnostic else None),
+                      gemini_model=args.gemini_model)
         return app.exec()
     except Exception as exc:
         log.warning("app operation_failed mode=%s type=%s",

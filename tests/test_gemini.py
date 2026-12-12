@@ -1,4 +1,5 @@
 from io import BytesIO
+from dataclasses import replace
 import json
 from threading import Event
 from unittest import TestCase
@@ -13,6 +14,61 @@ from chalk.teacher import Gemini, ProviderHTTPError
 
 
 class GeminiTests(TestCase):
+    def test_flash_lite_native_schema_can_request_one_fresh_crop(self):
+        frame = Frame("main", "fixture", (100, 80), (0, 0, 100, 80), (0, 0, 100, 80))
+        image = Image.new("RGB", (100, 80), "white")
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        original = Screenshot(frame, image.size, buffer.getvalue(), "available", signature(image))
+        cropped = replace(original, frame=replace(frame, id="detail", region=(20, 16, 70, 48)))
+        box = [200, 200, 900, 800]
+        plans = [{"segments": [], "inspection_bbox": box}, {"segments": [{
+            "speech": "Here is the part.", "actions": [{"tool": "annotate", "surface": "overlay",
+                "anchor": "the part", "duration_ms": 500, "args": {"id": "mark", "kind": "circle",
+                    "capture_id": "detail", "target": {"type": "visual_region",
+                        "coordinate_space": "gemini_1000", "bbox": [100, 200, 500, 700]}}}],
+        }]}]
+
+        def native_stream(plan):
+            text = json.dumps(plan)
+            chunks = [{"candidates": [{"content": {"parts": [{"thought": True, "text": "ignore"},
+                                                               {"text": text[:20]}]}}]},
+                      {"candidates": [{"content": {"parts": [{"text": text[20:]}]}, "finishReason": "STOP"}],
+                       "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 100}}]
+            return BytesIO(b"".join(b"data: "+json.dumps(chunk).encode()+b"\n\n" for chunk in chunks))
+
+        with patch("chalk.teacher.build_opener") as opener:
+            context = opener.return_value.open.return_value
+            response = context.__enter__.return_value
+            response.status = 200
+            response.headers = {"Content-Type": "text/event-stream"}
+            context.__enter__.side_effect = lambda: response
+            streams = iter(map(native_stream, plans))
+
+            def open_stream(*args, **kwargs):
+                response.readline.side_effect = next(streams).readline
+                return context
+
+            opener.return_value.open.side_effect = open_stream
+            crops = []
+            tutor = Gemini("fixture", model="gemini-3.5-flash-lite")
+            plan, frames, rejected = tutor.teach({"question": "Circle the part."}, original,
+                lambda bounds: crops.append(bounds) or cropped, Event())
+            requests = [item.args[0] for item in opener.return_value.open.call_args_list]
+        self.assertEqual(crops, [tuple(box)])
+        self.assertEqual(rejected, 0)
+        self.assertEqual(tutor.last_usage[0]["prompt_tokens"], 120)
+        self.assertEqual(prepare(plan[0].actions[0], {}, frames).rect, (34, 20.8, 35, 19.2))
+        for request in requests:
+            self.assertTrue(request.full_url.endswith("gemini-3.5-flash-lite:streamGenerateContent?alt=sse"))
+            self.assertEqual(request.get_header("X-goog-api-key"), "fixture")
+        payload = json.loads(requests[0].data)
+        config = payload["generationConfig"]
+        self.assertEqual(config["thinkingConfig"], {"thinkingLevel": "MINIMAL"})
+        self.assertIn("inspection_bbox", config["responseJsonSchema"]["properties"])
+        self.assertIn("inlineData", payload["contents"][0]["parts"][-1])
+        self.assertEqual(len(json.loads(requests[1].data)["contents"]), 2)
+
     def test_anonymous_probe_requests_a_key_without_calling_google(self):
         with patch("chalk.teacher.build_opener") as opener:
             with self.assertRaisesRegex(ValueError, "Enter a Gemini API key"):

@@ -3,6 +3,8 @@ from functools import lru_cache
 import math
 import re
 
+from .diagnostics import visual_trace
+
 
 BOARD_SIZE = (1000, 650)
 COLORS = {"ink": "#26323c", "red": "#da4147", "blue": "#237edb",
@@ -26,12 +28,21 @@ TERMINALS = {
     "not": {"in": (0, .5), "out": (1, .5)},
     "nand": {"a": (0, .32), "b": (0, .68), "out": (1, .5)},
     "nor": {"a": (0, .32), "b": (0, .68), "out": (1, .5)},
+    "xor": {"a": (0, .32), "b": (0, .68), "out": (1, .5)},
+    "xnor": {"a": (0, .32), "b": (0, .68), "out": (1, .5)},
+    "buffer": {"in": (0, .5), "out": (1, .5)},
+    "sr_flip_flop": {"s": (0, .25), "clk": (0, .5), "r": (0, .75), "q": (1, .25), "nq": (1, .75)},
+    "jk_flip_flop": {"j": (0, .25), "clk": (0, .5), "k": (0, .75), "q": (1, .25), "nq": (1, .75)},
+    "d_flip_flop": {"d": (0, .3), "clk": (0, .7), "q": (1, .25), "nq": (1, .75)},
+    "t_flip_flop": {"t": (0, .3), "clk": (0, .7), "q": (1, .25), "nq": (1, .75)},
     "flip_flop": {"d": (0, .3), "clk": (0, .7), "q": (1, .3), "nq": (1, .7)},
-    "flow_node": {"in": (.5, 0), "out": (.5, 1)},
+    "flow_node": {"in": (.5, 0), "out": (.5, 1), "left": (0, .5), "right": (1, .5)},
     "fsm_state": {"in": (0, .5), "out": (1, .5)},
     "axes": {}, "number_line": {},
 }
-TOOLS = frozenset("""draw_shape draw_component draw_path connect write write_math write_code
+DIAGRAM_TOOLS = frozenset(("draw_circuit", "draw_logic_circuit", "draw_flowchart",
+                           "draw_state_machine", "draw_timing_diagram", "draw_function_graph"))
+TOOLS = DIAGRAM_TOOLS | frozenset("""draw_shape draw_component draw_path connect write write_math write_code
 draw_waveform plot_graph draw_table annotate transform erase animate set_surface""".split())
 
 
@@ -105,14 +116,50 @@ class Frame:
     region: tuple
     ocr: tuple = ()
 
+    def quoted_boxes(self, quote):
+        needle = string(quote, 700).casefold().split()
+        if not needle:
+            raise ValueError("Missing exact OCR quote")
+        found = set()
+        words = {}
+        for item in self.ocr:
+            key, text = item["id"], item.get("text", "")
+            if key.startswith("w") and "_" in key:
+                line = "l" + key[1:].split("_", 1)[0]
+                words.setdefault(line, []).append(item)
+            elif key.startswith(("l", "r")) and text.casefold().split() == needle:
+                boxes = self.text_boxes({"ids": [key]})
+                found.add(boxes)
+        groups = [item["lines"] for item in self.ocr if item["id"].startswith("r") and item.get("lines")]
+        groups.extend([line] for line in words if not any(line in group for group in groups))
+        for group in groups:
+            tokens = [(line, item) for line in group for item in words.get(line, ())]
+            for offset in range(len(tokens)-len(needle)+1):
+                window = tokens[offset:offset+len(needle)]
+                if [item["text"].casefold() for _, item in window] != needle:
+                    continue
+                slices = {}
+                for line, item in window:
+                    slices.setdefault(line, []).append(item["bbox"])
+                native = [union(boxes) for boxes in slices.values()]
+                mapped = tuple(box_map(box, self.region) for box in native)
+                found.add(mapped)
+        if len(found) != 1:
+            raise ValueError("OCR quote is absent or ambiguous")
+        return next(iter(found))
+
     def text_boxes(self, target):
         ids = target.get("ids")
-        if not isinstance(ids, list) or not 1 <= len(ids) <= 24:
+        if ids is None and target.get("quote") is not None:
+            return self.quoted_boxes(target["quote"])
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 120:
             raise ValueError("Missing OCR identifiers")
         index = {item["id"]: item for item in self.ocr}
         boxes = {}
         for key in ids:
-            item = index[identifier(key)]
+            item = index.get(identifier(key))
+            if item is None:
+                raise ValueError("Unknown OCR reference")
             for line in item.get("lines", [key]):
                 boxes[line] = box_map(index[line]["bbox"], self.region)
         return tuple(boxes.values())
@@ -121,13 +168,22 @@ class Frame:
         kind = target.get("type")
         if kind == "ocr":
             return union(self.text_boxes(target))
-        elif kind == "visual_region" and target.get("coordinate_space") == "normalized_1000":
-            box = bbox(target["bbox"])
-            if target.get("confidence") != "high" or (box[2]-box[0])*(box[3]-box[1]) > 420000:
-                raise ValueError("Visual location is too uncertain or too broad")
+        elif kind == "visual_region":
+            box = normalized_box(target["bbox"], target.get("coordinate_space"))
+            bbox(box)
         else:
             raise ValueError("Invalid annotation target")
         return box_map(box, self.region)
+
+
+def normalized_box(value, space):
+    coordinates = vector(value, 4)
+    if space == "normalized_1000":
+        return coordinates
+    if space == "gemini_1000":
+        ymin, xmin, ymax, xmax = coordinates
+        return xmin, ymin, xmax, ymax
+    raise ValueError("Unknown coordinate convention")
 
 
 @dataclass(frozen=True)
@@ -148,13 +204,15 @@ class Object:
     areas: tuple = ()
     focus: bool = False
     line_direction: tuple = (1, 1)
+    note: bool = False
+    handwritten: bool = False
 
 
 def terminal(obj, name):
     try:
         u, v = TERMINALS[obj.kind][name]
     except KeyError as exc:
-        raise ValueError(f"{obj.id} has no terminal {name}") from exc
+        raise ValueError("Component has no such terminal") from exc
     x, y, w, h = obj.rect
     angle = math.radians(obj.rotation)
     dx, dy = (u-.5)*w, (v-.5)*h
@@ -263,6 +321,8 @@ class Action:
     surface: str
     args: dict
     duration: int
+    anchor: str = ""
+    delay_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -297,8 +357,12 @@ def parse_plan(data):
                 if tool != "set_surface":
                     identifier(args["id"])
                 duration = int(number(item["duration_ms"], 0, 2500))
-                actions.append(Action(tool, surface, args, duration))
-            except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                anchor = string(item.get("anchor", ""), 240)
+                parsed = Action(tool, surface, args, duration, anchor)
+                visual_trace("parsed", parsed)
+                actions.append(parsed)
+            except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+                visual_trace("parse_rejected", reason=type(exc).__name__)
                 rejected += 1
         segments.append(Segment(speech, tuple(actions)))
     return tuple(segments), rejected
@@ -309,32 +373,46 @@ def prepare(action, objects, frames, board_page=0):
     tool, surface, args = action.tool, action.surface, action.args
     if tool == "set_surface":
         return None
-    if surface == "overlay" and tool not in ("annotate", "write_code"):
-        raise ValueError("Screen actions require screenshot grounding")
+    overlay = surface == "overlay"
+    capture_id = ""
+    frame = None
+    if overlay:
+        capture_id = args.get("capture_id")
+        if not isinstance(capture_id, str) or capture_id not in frames:
+            raise ValueError("Missing or unknown capture identifier")
+        frame = frames[capture_id]
     key = identifier(args["id"])
     if tool in ("erase", "transform", "animate"):
         obj = objects[key]
         if obj.owner != "teacher":
             raise ValueError("Teacher actions cannot edit student objects")
+        if bool(obj.capture_id) != overlay:
+            raise ValueError("Object belongs to another surface")
         if tool == "transform":
             if obj.ends:
                 raise ValueError("Move the components attached to this connector")
             page = board_page + int(number(args["page"], 0, 99)) if "page" in args else max(
                 0, int(obj.rect[1]//BOARD_SIZE[1]))
             linear = obj.kind in LINE_KINDS
-            return replace(obj, rect=board_rect(args["bbox"], linear=linear, page=page),
-                           line_direction=line_direction(args["bbox"]) if linear else (1, 1),
-                           rotation=number(args.get("rotation", obj.rotation), -360, 360))
-        return obj
+            raw = screen_box(args) if overlay and "bbox" in args else args.get("bbox")
+            rect = obj.rect
+            if raw is not None or "target" in args:
+                rect = screen_rect(frame, args, linear) if overlay else board_rect(raw, linear=linear, page=page)
+            rotation = number(args.get("rotation", obj.rotation), -360, 360)
+            if overlay and (obj.areas or obj.points and obj.kind == "arrow"):
+                raise ValueError("Redraw grounded annotation geometry instead of transforming it")
+            return replace(obj, rect=rect, capture_id=capture_id,
+                           line_direction=line_direction(raw) if linear and raw is not None else obj.line_direction,
+                           rotation=rotation)
+        return replace(obj, capture_id=capture_id)
     if key in objects:
         raise ValueError("Duplicate drawing identifier")
 
-    kind, rect, points, cells, ends, capture_id, areas = tool, (0, 0, 0, 0), (), (), (), "", ()
+    kind, rect, points, cells, ends, areas = tool, (0, 0, 0, 0), (), (), (), ()
     direction = (1, 1)
     label = string(args.get("label", ""))
     rotation = number(args.get("rotation", 0), -360, 360)
     if tool == "write_code" and surface == "overlay":
-        capture_id = identifier(args["capture_id"])
         if args["target"].get("type") != "visual_region":
             raise ValueError("On-screen code needs an empty visual region")
         x, y, right, bottom = frames[capture_id].ground(args["target"])
@@ -343,7 +421,6 @@ def prepare(action, objects, frames, board_page=0):
     elif tool == "annotate":
         if surface != "overlay":
             raise ValueError("Annotations must reference the screen overlay")
-        capture_id = identifier(args["capture_id"])
         x, y, right, bottom = frames[capture_id].ground(args["target"])
         rect = (x, y, right-x, bottom-y)
         kind = args["kind"]
@@ -363,6 +440,8 @@ def prepare(action, objects, frames, board_page=0):
         if ends[:2] == ends[2:]:
             raise ValueError("A connection needs two distinct terminals")
         endpoints(Object(key, kind, rect, ends=ends), objects)
+        if overlay and any(not objects[ref].capture_id for ref in ends[::2]):
+            raise ValueError("Connector terminals belong to another surface")
         kind = "transition" if args.get("arrow") is True else "connect"
     else:
         if tool in ("draw_shape", "draw_component"):
@@ -370,9 +449,10 @@ def prepare(action, objects, frames, board_page=0):
             if kind not in (SHAPES if tool == "draw_shape" else TERMINALS):
                 raise ValueError("Unknown kind of shape or component")
         page = board_page + int(number(args.get("page", 0), 0, 99))
-        rect = board_rect(args["bbox"], linear=kind in LINE_KINDS, page=page)
-        if kind in LINE_KINDS:
-            direction = line_direction(args["bbox"])
+        linear = kind in LINE_KINDS
+        rect = screen_rect(frame, args, linear) if overlay else board_rect(args["bbox"], linear=linear, page=page)
+        if linear and "bbox" in args:
+            direction = line_direction(screen_box(args) if overlay else args["bbox"])
         if tool in ("draw_path", "draw_waveform", "plot_graph") or kind in ("polygon", "curve"):
             minimum = 3 if kind == "polygon" else 2
             raw = args["points"]
@@ -401,12 +481,33 @@ def prepare(action, objects, frames, board_page=0):
                   number(args.get("width", 3), 1, 24),
                   number(args.get("opacity", .36 if kind == "highlight" else 1), .1, 1),
                   rotation, label, points, cells, ends, capture_id=capture_id, areas=areas,
-                  focus=tool == "annotate" and args.get("focus") is True, line_direction=direction)
+                  focus=tool == "annotate" and args.get("focus") is True, line_direction=direction,
+                  note=tool == "annotate" and kind == "text",
+                  handwritten=kind == "text" and (overlay or args.get("style") == "handwritten"))
 
 
 def line_direction(value):
     x, y, right, bottom = vector(value, 4)
     return (1 if x <= right else -1, 1 if y <= bottom else -1)
+
+
+def screen_box(args):
+    return normalized_box(args["bbox"], args.get("coordinate_space", "normalized_1000"))
+
+
+def screen_rect(frame, args, linear):
+    if "target" in args:
+        left, top, right, bottom = frame.ground(args["target"])
+        return left, top, right-left, bottom-top
+    raw = screen_box(args)
+    if not linear:
+        x, y, right, bottom = box_map(raw, frame.region)
+        return x, y, right-x, bottom-y
+    a, b, c, d = raw
+    if (a, b) == (c, d):
+        raise ValueError("Expected a nonempty line")
+    x, y, w, h = frame.region
+    return x+min(a, c)*w/1000, y+min(b, d)*h/1000, abs(a-c)*w/1000, abs(b-d)*h/1000
 
 
 def board_rect(value, linear=False, page=0):

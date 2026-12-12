@@ -1,22 +1,28 @@
 from dataclasses import replace
 from functools import lru_cache
-from math import atan2, cos, hypot, sin
+from math import atan2, ceil, cos, hypot, sin
 from uuid import uuid4
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPolygonF, QTextLayout, QTextOption
 from PySide6.QtWidgets import QWidget
 
-from .model import BOARD_SIZE, COLORS, Object, Scene, endpoints, wire_polyline
+from .model import BOARD_SIZE, COLORS, TERMINALS, Object, Scene, endpoints, wire_polyline
 
 
 TEXT_KINDS = frozenset(("text", "math", "code"))
 
 
 @lru_cache(maxsize=48)
-def text_layout(text, kind, width):
-    font = QFont({"code": "Consolas", "math": "Cambria Math"}.get(kind, "Segoe UI"))
+def drawing_font(kind):
+    font = QFont({"code": "Consolas", "math": "Cambria Math", "handwritten": "Segoe Print"}.get(kind, "Segoe UI"))
     font.setPixelSize(19 if kind == "code" else 22)
+    return font
+
+
+@lru_cache(maxsize=48)
+def text_layout(text, kind, width):
+    font = drawing_font(kind)
     option = QTextOption()
     option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
     option.setFlags(QTextOption.Flag.IncludeTrailingSpaces)
@@ -39,13 +45,12 @@ def fit_board_text(obj):
     if obj.kind not in TEXT_KINDS or obj.capture_id:
         return obj
     x, y, width, height = obj.rect
-    if obj.kind == "code":
-        x = min(x, BOARD_SIZE[0]-570)
-        width = min(BOARD_SIZE[0]-x-12, max(550, width))
-    elif width < 180:
-        x = min(x, BOARD_SIZE[0]-192)
-        width = 180
-    _, needed = text_layout(obj.label, obj.kind, round(width)-24)
+    style = "handwritten" if obj.handwritten else obj.kind
+    metrics = QFontMetricsF(drawing_font(style))
+    natural = ceil(max(map(metrics.horizontalAdvance, obj.label.split("\n"))))+24
+    width = min(BOARD_SIZE[0]-12, max(width, min(760 if obj.kind == "code" else 180, natural)))
+    x = min(x, BOARD_SIZE[0]-width-12)
+    _, needed = text_layout(obj.label, style, round(width)-24)
     return replace(obj, rect=(x, y, width, max(height, needed+20)))
 
 
@@ -82,8 +87,20 @@ def path_for(obj, scene):
                 path.cubicTo(start[0]-width*.65, start[1]-rise, *control, *end)
                 arrow(control, end)
             elif start != end:
-                poly(start, end)
-                arrow(start, end)
+                reverse = any(other.kind == "transition" and other.ends[::2] == obj.ends[::2][::-1]
+                              for other in scene.values())
+                if reverse:
+                    dx, dy = end[0]-start[0], end[1]-start[1]
+                    length = hypot(dx, dy)
+                    offset = min(72, max(28, length*.21))
+                    middle = (start[0]+dx/2-dy*offset/length, start[1]+dy/2+dx*offset/length)
+                    path.moveTo(*start)
+                    path.quadTo(*middle, *end)
+                    arrow(middle, end)
+                else:
+                    points = wire_polyline(obj, scene)
+                    poly(*points)
+                    arrow(next(p for p in reversed(points[:-1]) if p != end), end)
         else:
             poly(*wire_polyline(obj, scene))
     elif kind == "arrow" and obj.capture_id and obj.points:
@@ -101,7 +118,7 @@ def path_for(obj, scene):
     elif kind in ("circle", "ellipse", "spotlight", "fsm_state"):
         pad = 4 if obj.capture_id and kind == "circle" else 0
         path.addEllipse(QRectF(x-pad, y-pad, w+2*pad, h+2*pad))
-    elif kind in ("rectangle", "flow_node", "flip_flop", "draw_table"):
+    elif kind in ("rectangle", "flow_node", "flip_flop", "draw_table") or kind.endswith("_flip_flop"):
         rect = QRectF(x, y, w, h)
         if kind == "flow_node":
             path.addRoundedRect(rect, 10, 10)
@@ -114,11 +131,12 @@ def path_for(obj, scene):
             for row in range(1, len(obj.cells)):
                 v = row/len(obj.cells)
                 line((0, v), (1, v))
-        elif kind == "flip_flop":
-            line((0, .3), (.18, .3))
-            line((0, .6), (.14, .7), (0, .8))
-            line((.82, .3), (1, .3))
-            line((.82, .7), (1, .7))
+        elif kind.endswith("flip_flop"):
+            for name, (u, v) in TERMINALS[kind].items():
+                if name == "clk":
+                    line((0, v-.07), (.12, v), (0, v+.07))
+                else:
+                    line((u, v), (.13 if u == 0 else .87, v))
     elif kind == "triangle":
         line((.5, 0), (1, 1), (0, 1), (.5, 0))
     elif kind == "bracket":
@@ -177,10 +195,10 @@ def path_for(obj, scene):
         line((.5, 0), (.5, .42))
         for a, b, v in ((.12, .88, .42), (.25, .75, .62), (.38, .62, .82)):
             line((a, v), (b, v))
-    elif kind in ("and", "nand", "or", "nor", "not"):
-        curved = kind in ("or", "nor")
-        bubble = .12 if kind in ("nand", "nor", "not") else 0
-        if kind == "not":
+    elif kind in ("and", "nand", "or", "nor", "xor", "xnor", "not", "buffer"):
+        curved = kind in ("or", "nor", "xor", "xnor")
+        bubble = .12 if kind in ("nand", "nor", "xnor", "not") else 0
+        if kind in ("not", "buffer"):
             line((0, .5), (.2, .5))
             line((.2, .1), (.2, .9), (.72, .5), (.2, .1))
         else:
@@ -191,6 +209,9 @@ def path_for(obj, scene):
                 path.cubicTo(x+w*.45, y+h*.06, x+w*.68, y+h*.2, x+w*.72, y+h*.5)
                 path.cubicTo(x+w*.68, y+h*.8, x+w*.45, y+h*.94, x+w*.2, y+h*.9)
                 path.quadTo(x+w*.43, y+h*.5, x+w*.2, y+h*.1)
+                if kind in ("xor", "xnor"):
+                    path.moveTo(x+w*.14, y+h*.1)
+                    path.quadTo(x+w*.37, y+h*.5, x+w*.14, y+h*.9)
             else:
                 path.lineTo(x+w*.46, y+h*.1)
                 path.cubicTo(x+w*.8, y+h*.1, x+w*.8, y+h*.9, x+w*.46, y+h*.9)
@@ -261,14 +282,15 @@ def render(painter, obj, scene, progress=1):
             length = min(1, max(0, progress*len(areas)-i))
             painter.fillRect(QRectF(left, top, (right-left)*length, bottom-top), color)
     elif obj.kind in TEXT_KINDS:
-        screen_note = bool(obj.capture_id) and obj.kind != "code"
+        screen_note = obj.note
         width = 260 if screen_note else w
         height = 92 if screen_note else h
         if screen_note:
             clip = painter.clipBoundingRect()
             x = x+w+7 if x+w+width+7 <= clip.right() else max(0, x-width-7)
             y = min(y, max(0, clip.bottom()-height))
-        paragraphs, needed = text_layout(obj.label, obj.kind, round(width)-24)
+        paragraphs, needed = text_layout(obj.label, "handwritten" if obj.handwritten else obj.kind,
+                                         round(width)-24)
         reveal = min(height, needed+20) * progress
         painter.setClipRect(QRectF(x, y, width, reveal), Qt.ClipOperation.IntersectClip)
         if obj.kind == "code" or screen_note:
@@ -288,11 +310,31 @@ def render(painter, obj, scene, progress=1):
                     rect = QRectF(x+i*cell_w, y+j*cell_h, cell_w, cell_h)
                     painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
                                      QFontMetricsF(font).elidedText(cell, Qt.TextElideMode.ElideRight, int(cell_w-5)))
-        elif obj.label and progress >= .7 and not obj.ends:
+        elif obj.kind.endswith("flip_flop") and progress >= .7:
+            font = QFont("Segoe UI")
+            font.setPixelSize(max(8, int(min(16, h*.16, w*.15))))
+            painter.setFont(font)
+            for name, (u, v) in TERMINALS[obj.kind].items():
+                if name != "clk":
+                    painter.drawText(QRectF(x+w*(.16 if u == 0 else .61), y+h*v-h*.14, w*.24, h*.28),
+                                     Qt.AlignmentFlag.AlignCenter, {"nq": "Q̅"}.get(name, name.upper()))
+            kind = obj.kind.removesuffix("_flip_flop").upper()
+            painter.drawText(QRectF(x+w*.38, y, w*.24, h), Qt.AlignmentFlag.AlignCenter,
+                             kind if obj.kind != "flip_flop" else "FF")
+            if obj.label and obj.label != kind:
+                painter.drawText(QRectF(x, y-23, w, 21), Qt.AlignmentFlag.AlignCenter, obj.label)
+        elif obj.label and progress >= .7 and obj.ends:
+            font = QFont("Segoe UI")
+            font.setPixelSize(14)
+            painter.setFont(font)
+            middle = path_for(obj, scene).pointAtPercent(.5)
+            painter.drawText(QRectF(middle.x()-55, middle.y()-22, 110, 20),
+                             Qt.AlignmentFlag.AlignCenter, obj.label)
+        elif obj.label and progress >= .7:
             font = QFont("Segoe UI")
             font.setPixelSize(18)
             painter.setFont(font)
-            inside = obj.kind in ("flip_flop", "flow_node", "fsm_state")
+            inside = obj.kind in ("flow_node", "fsm_state")
             painter.drawText(QRectF(x, y if inside else y-27, w, h if inside else 24),
                              Qt.AlignmentFlag.AlignCenter, obj.label)
     painter.restore()
@@ -387,6 +429,8 @@ class Canvas(QWidget):
             for y_break in range(BOARD_SIZE[1], self.logical_height, BOARD_SIZE[1]):
                 painter.drawLine(QPointF(0, y_break), QPointF(BOARD_SIZE[0], y_break))
         objects = self.scene.objects
+        if self.overlay:
+            objects = {key: obj for key, obj in objects.items() if self.visible(obj)}
         geometry = objects | {key: obj for key, (obj, _) in self.preview.items()} if self.preview else objects
         for owner in ("student", "teacher"):
             for obj in objects.values():

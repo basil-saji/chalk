@@ -1,4 +1,5 @@
 from dataclasses import replace
+from io import BytesIO
 import json
 from threading import Event
 import unittest
@@ -6,10 +7,12 @@ import unittest
 from PIL import Image, ImageDraw
 
 from chalk.capture import Screenshot, changed, signature
+from chalk.diagrams import compile_diagram
 from chalk.model import Action, Frame, Object, Scene, Segment, board_rect, box_map, endpoints, parse_plan, prepare, wire_polyline
 from chalk.speech import Playback
 from chalk.teacher import Cancelled, Mock, Savant, PlanStream, SubQNetworkError
 from chalk.timeline import DEFER_DRAWING, Timeline
+from chalk.visual_plan import VisualPlan
 
 
 def action(tool, **args):
@@ -22,7 +25,9 @@ def fixture():
                   (0, 0, 640, 360),
                   ({"id": "l1", "text": "The capacitor stores electrical energy.",
                     "bbox": (100, 200, 600, 270)},))
-    return Screenshot(frame, image.size, b"test fixture", "available", signature(image))
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return Screenshot(frame, image.size, output.getvalue(), "available", signature(image))
 
 
 class Coordinates(unittest.TestCase):
@@ -49,13 +54,13 @@ class Coordinates(unittest.TestCase):
         mark = prepare(highlight, {}, {frame.id: frame})
         self.assertEqual(mark.areas, ((64, 72, 384, 97.2), (64, 104.4, 256, 118.8)))
 
-    def test_rejects_unknown_or_uncertain_grounding(self):
+    def test_rejects_unknown_ids_and_handles_large_visual_regions(self):
         frame = fixture().frame
-        with self.assertRaises(KeyError):
+        with self.assertRaisesRegex(ValueError, "Unknown OCR reference"):
             frame.ground({"type": "ocr", "ids": ["fake"]})
-        with self.assertRaises(ValueError):
-            frame.ground({"type": "visual_region", "confidence": "low",
-                          "coordinate_space": "normalized_1000", "bbox": [3, 4, 9, 19]})
+        self.assertEqual(frame.ground({"type": "visual_region", "confidence": "low",
+                         "coordinate_space": "normalized_1000", "bbox": [0, 0, 900, 1000]}),
+                         (0, 0, 576, 360))
         for values in ([0, 0, 1001, 1000], [100, 100, 100, 200], [0, 0, float("nan"), 9]):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 board_rect(values)
@@ -70,8 +75,62 @@ class Coordinates(unittest.TestCase):
         ImageDraw.Draw(current).rectangle((30, 20, 90, 50), fill="black")
         self.assertTrue(changed(original, current))
 
+    def test_signed_monitor_and_google_coordinates_use_one_conversion(self):
+        frame = replace(fixture().frame, region=(80, 40, 200, 100))
+        target = {"type": "visual_region", "coordinate_space": "gemini_1000",
+                  "bbox": [200, 100, 500, 600]}
+        self.assertEqual(frame.ground(target), (100, 60, 200, 90))
+
+    def test_unique_quote_can_span_two_ocr_lines(self):
+        frame = replace(fixture().frame, ocr=(
+            {"id": "l1", "text": "A blue sky", "bbox": (20, 20, 430, 60)},
+            {"id": "l2", "text": "is visible", "bbox": (20, 90, 380, 130)},
+            {"id": "w1_1", "text": "A", "bbox": (20, 20, 40, 60)},
+            {"id": "w1_2", "text": "blue", "bbox": (50, 20, 185, 60)},
+            {"id": "w1_3", "text": "sky", "bbox": (200, 20, 430, 60)},
+            {"id": "w2_1", "text": "is", "bbox": (20, 90, 55, 130)},
+            {"id": "w2_2", "text": "visible", "bbox": (70, 90, 380, 130)},
+            {"id": "r1", "text": "A blue sky\nis visible", "bbox": (20, 20, 430, 130),
+             "lines": ["l1", "l2"]},
+        ))
+        boxes = frame.text_boxes({"quote": "BLUE sky is"})
+        self.assertEqual(boxes, tuple(box_map(box, frame.region)
+                                     for box in [(50, 20, 430, 60), (20, 90, 55, 130)]))
+        self.assertRaisesRegex(ValueError, "absent or ambiguous", frame.text_boxes, {"quote": "purple"})
+
+    def test_target_change_ignores_a_caret_and_motion_outside_the_mark(self):
+        old = Image.new("RGB", (224, 144), "white")
+        target = (300, 300, 750, 480)
+        new = old.copy()
+        draw = ImageDraw.Draw(new)
+        draw.line((70, 45, 70, 52), fill="black")
+        draw.rectangle((4, 6, 50, 38), fill="black")
+        self.assertFalse(changed(old, new, target))
+        draw.rectangle((95, 45, 144, 57), fill="black")
+        self.assertTrue(changed(old, new, target))
+
 
 class Drawing(unittest.TestCase):
+    def test_semantic_circuit_compiles_atomically_to_named_editable_objects(self):
+        frame = fixture().frame
+        frames = {frame.id: frame}
+        scene = VisualPlan({})
+        circuit = Action("draw_circuit", "overlay", {"id": "rc", "bbox": [60, 90, 820, 780],
+            "nodes": [{"id": "R", "kind": "resistor"}, {"id": "C", "kind": "capacitor"}],
+            "edges": [{"from_id": "R", "from_pin": "b", "to_id": "C", "to_pin": "a"}]}, 500, "these")
+        segment = scene.stage(Segment("See these components.", (circuit,)), frames)
+        self.assertEqual([a.args["id"] for a in segment.actions], ["rc-R", "rc-C", "rc-edge0"])
+        self.assertTrue(all(a.anchor == "these" and a.args["capture_id"] == frame.id for a in segment.actions))
+        wire = scene.scenes[True]["rc-edge0"]
+        self.assertEqual(wire.ends, ("rc-R", "b", "rc-C", "a"))
+        broken = replace(circuit, args={**circuit.args, "id": "bad", "edges": [
+            {"from_id": "R", "from_pin": "fake", "to_id": "C", "to_pin": "a"}]})
+        self.assertEqual(scene.stage(Segment("Invalid.", (broken,)), frames).actions, ())
+        self.assertNotIn("bad-R", scene.scenes[True])
+        graph = Action("draw_function_graph", "whiteboard", {"id": "graph", "bbox": [30, 40, 800, 820],
+                       "function": "polynomial", "coefficients": [0, 0, 1]}, 500)
+        self.assertEqual([a.tool for a in compile_diagram(graph, {})], ["draw_shape", "draw_shape", "plot_graph"])
+
     def test_keeps_all_connections_in_a_dense_teaching_step(self):
         actions = [{"tool": "connect", "surface": "whiteboard", "anchor": "Connect",
                     "args": {"id": f"lead{i}", "from_id": "first", "from_pin": "out",
@@ -171,6 +230,43 @@ class Drawing(unittest.TestCase):
 
 
 class Teaching(unittest.TestCase):
+    def test_requested_drawing_gets_one_repair_and_refuses_false_success(self):
+        requests = []
+        reply = {"choices": [{"finish_reason": "stop", "message": {
+            "content": '{"segments":[{"speech":"An answer.","actions":[]}]}'}}]}
+
+        def transport(payload):
+            requests.append(payload["max_tokens"])
+            return reply
+
+        with self.assertRaisesRegex(ValueError, "requested visual"):
+            Savant("fixture", transport).teach({"question": "Draw an ellipse."}, fixture(), None, Event())
+        self.assertEqual(len(requests), 2)
+        self.assertLess(requests[-1], requests[0])
+
+    def test_recovers_bad_action_and_preserves_good_narration(self):
+        requests = []
+        original = fixture()
+
+        def transport(payload):
+            requests.append(payload["max_tokens"])
+            name = "unknown" if len(requests) == 1 else "Ellipse"
+            return {"choices": [{"message": {"content": json.dumps({"segments": [{
+                "speech": "This is the relevant area." if len(requests) == 1 else "Here it is.",
+                "actions": [{"tool": "draw_shape", "surface": "overlay", "anchor": "Here",
+                             "args": {"id": "mark", "kind": name, "bbox": [100, 200, 300, 700]},
+                             "duration_ms": 100}],
+            }]})}}]}
+
+        result, _, rejected = Savant("fixture", transport).teach(
+            {"question": "Circle this."}, original, None, Event())
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(rejected, 1)
+        self.assertFalse(result[0].actions)
+        repaired = result[1].actions[0]
+        self.assertEqual((repaired.anchor, repaired.args["kind"], repaired.args["capture_id"]),
+                         ("Here", "ellipse", original.frame.id))
+
     def test_model_can_choose_speech_without_a_surface_override(self):
         requests = []
 
@@ -180,7 +276,7 @@ class Teaching(unittest.TestCase):
                 '{"segments":[{"speech":"Here is the answer.","actions":[]}]}'}}]}
 
         plan, _, _ = Savant("fixture", transport).teach(
-            {"question": "Draw a word in this sentence"}, fixture(), None, Event())
+            {"question": "Explain what this sentence means."}, fixture(), None, Event())
         self.assertEqual(len(requests), 1)
         self.assertNotIn("preferred_visual_surface", requests[0]["messages"][1]["content"][0]["text"])
         self.assertEqual(plan[0].actions, ())
@@ -300,7 +396,7 @@ class Teaching(unittest.TestCase):
         self.assertEqual(requests[0]["response_format"]["type"], "json_schema")
         self.assertEqual(requests[0]["messages"][1]["content"][-1]["type"], "image_url")
         self.assertTrue(requests[0]["messages"][1]["content"][-1]["image_url"]["url"].startswith(
-            "data:image/png;base64,"))
+            "data:image/jpeg;base64,"))
         self.assertEqual(requests[1]["messages"][-3]["tool_call_id"], "inspect1")
         self.assertEqual(requests[1]["messages"][-1]["content"][-1]["type"], "image_url")
 
@@ -326,6 +422,29 @@ class Scheduling(unittest.TestCase):
             lambda text, error: self.events.append(("caption", text)),
             lambda text, done: self.events.append(("record", text, done)),
             lambda: self.events.append(("idle",)), clock=lambda: self.now)
+
+    def test_anchor_uses_spoken_position_and_stop_clears_delayed_actions(self):
+        first = Action("draw_shape", "overlay", {"id": "first"}, 100, "See")
+        later = Action("draw_shape", "overlay", {"id": "later"}, 100, "blue gate", 250)
+        self.timeline.start([Segment("See the blue, gate now.", (first, later))])
+        self.timeline.tick()
+        job = self.jobs[0]
+        job.started.set()
+        job.position = 0
+        self.timeline.tick()
+        self.now = .12
+        self.timeline.tick()
+        self.assertIn(("finish", "first", True), self.events)
+        job.position = len("See the ")
+        self.now = .18
+        self.timeline.tick()
+        self.assertEqual(len(self.timeline.delayed), 1)
+        self.timeline.stop()
+        self.now = .6
+        self.timeline.tick()
+        self.assertTrue(job.cancelled.is_set())
+        self.assertFalse(self.timeline.delayed)
+        self.assertFalse(any(len(event) > 1 and event[1] == "later" for event in self.events))
 
     def test_stream_waits_for_later_steps_without_replaying_the_first(self):
         self.timeline.start((), streaming=True)

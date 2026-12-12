@@ -53,7 +53,14 @@ def changed(original, current, region=None):
         rect = (max(0, a-1), max(0, b-1), min(original.width, c+1), min(original.height, d+1))
         original, current = original.crop(rect), current.crop(rect)
     delta = ImageChops.difference(original, current)
-    significant = sum(max(pixel) > 24 for pixel in batched(delta.tobytes(), 3))
+    changed_pixels = [index for index, pixel in enumerate(batched(delta.tobytes(), 3)) if max(pixel) > 24]
+    significant = len(changed_pixels)
+    if region and significant >= 2:
+        columns = [index % delta.width for index in changed_pixels]
+        rows = [index // delta.width for index in changed_pixels]
+        if max(columns)-min(columns) <= 1 and 2 <= max(rows)-min(rows) <= 10:
+            # A narrow, short blinking caret is irrelevant to the underlying material.
+            return False
     return significant >= max(2 if region else 10,
                               delta.width * delta.height * (.09 if region else .025))
 

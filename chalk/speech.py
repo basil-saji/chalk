@@ -10,6 +10,7 @@ class Playback:
     cancelled: Event = field(default_factory=Event)
     error: str = ""
     spoken: str = ""
+    position: int | None = None
 
 
 def voices():
@@ -56,6 +57,7 @@ def _speak(job, text, voice_id, rate, volume):
             if status.CurrentStreamNumber == stream and status.RunningState == 2:
                 job.started.set()
                 completed = utf16[:2*max(0, status.InputWordPosition)].decode("utf-16-le", "ignore")
+                job.position = len(completed)
                 if len(completed) > len(job.spoken):
                     job.spoken = completed.rstrip()
         if not job.cancelled.is_set():

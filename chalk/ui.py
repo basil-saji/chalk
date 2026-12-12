@@ -15,10 +15,11 @@ from PySide6.QtWidgets import (
 
 from . import capture, speech, windows
 from .controls import FLOAT_STYLE, Panel
-from .diagnostics import log, log_path
+from .diagnostics import log, log_path, visual_trace
 from .drawing import Canvas, bounds, fit_board_text, text_layout
 from .model import BOARD_SIZE, Object, prepare
-from .teacher import PROVIDERS, Cancelled, Mock, check_cancel
+from .teacher import GEMINI_MODELS, PROVIDERS, Cancelled, Mock, check_cancel, make_provider
+from .visual_plan import validation_reason
 from .timeline import DEFER_DRAWING, Timeline
 
 
@@ -201,6 +202,10 @@ class Settings(QDialog):
             self.provider.addItem(engine.name, provider)
         self.provider.setCurrentIndex(self.provider.findData(owner.provider))
         form.addRow("Provider", self.provider)
+        self.gemini_model = QComboBox()
+        self.gemini_model.addItems(GEMINI_MODELS)
+        self.gemini_model.setCurrentText(getattr(owner, "gemini_model", GEMINI_MODELS[0]))
+        form.addRow("Gemini model", self.gemini_model)
         self.key = QLineEdit()
         self.key.setAccessibleName("API key")
         self.key.setMaxLength(1024)
@@ -313,6 +318,7 @@ class Settings(QDialog):
 
     def load_provider_key(self):
         selected = self.provider.currentData()
+        self.gemini_model.setEnabled(selected == "gemini")
         self.connection_check = None
         self.diagnostic_result.clear()
         self.error.hide()
@@ -366,7 +372,7 @@ class Settings(QDialog):
         if not self.valid_key(key):
             self.show_key_error("Paste the API key without spaces or line breaks.")
             return
-        engine = PROVIDERS[selected](key)
+        engine = make_provider(selected, key, self.gemini_model.currentText())
         check = self.connection_check = object()
         self.connection.setEnabled(False)
         self.diagnostic_result.setText(f"Checking {engine.name}…")
@@ -410,7 +416,7 @@ class Settings(QDialog):
 class Tutor(QObject):
     dispatch = Signal(object)
 
-    def __init__(self, app, diagnostic=False, provider=None, settings=None):
+    def __init__(self, app, diagnostic=False, provider=None, settings=None, gemini_model=None):
         super().__init__()
         self.app = app
         self.dispatch.connect(self.call_gui)
@@ -419,6 +425,8 @@ class Tutor(QObject):
                          QSettings("Chalk", "Diagnostics" if diagnostic else "Chalk"))
         selected = provider or self.settings.value("provider", "mock")
         self.provider = selected if selected in PROVIDERS else "mock"
+        selected_model = gemini_model or self.settings.value("gemini_model", GEMINI_MODELS[0])
+        self.gemini_model = selected_model if selected_model in GEMINI_MODELS else GEMINI_MODELS[0]
         try:
             self.key = windows.read_key(self.provider) if self.provider != "mock" else ""
         except Exception as exc:
@@ -585,9 +593,11 @@ class Tutor(QObject):
             if not dialog.exec():
                 return
             selected = dialog.provider.currentData()
-            if selected != self.provider:
+            model = dialog.gemini_model.currentText()
+            if selected != self.provider or model != self.gemini_model:
                 self.stop()
             self.provider, self.key = selected, dialog.saved_key
+            self.gemini_model = model
             self.voice_id = dialog.voices.currentData()
             self.rate, self.volume = dialog.rate.value(), dialog.volume.value()
             self.language = dialog.ocr.text().strip()
@@ -599,6 +609,7 @@ class Tutor(QObject):
                 self.apply_ink(canvas)
             for key, value in {
                 "provider": self.provider, "voice": self.voice_id, "rate": self.rate, "volume": self.volume,
+                "gemini_model": self.gemini_model,
                 "ocr": self.language, "pen_width": self.pen_width, "highlight_width": self.highlight_width,
                 "pen_opacity": self.pen_opacity, "highlight_opacity": self.highlight_opacity,
                 "pen_color": self.pen_color, "highlight_color": self.highlight_color,
@@ -690,8 +701,12 @@ class Tutor(QObject):
                         for item in self.history[-8:] if isinstance(item, dict)
                         and isinstance(item.get("text"), str) and "role" in item],
             "student_annotations": student, "cursor": normal(*cursor) if cursor else None,
+            "recent_actions": self.completed[-20:],
             "whiteboard": [{key: getattr(o, key) if key != "label" else o.label[:160] for key in board_keys}
                            for o in list(self.board.canvas.scene.objects.values())[-64:]],
+            "overlay": [{key: getattr(o, key) for key in (*board_keys, "capture_id")}
+                        for o in list(overlay.scene.objects.values())[-48:]
+                        if o.owner == "teacher" and overlay.visible(o)],
         }
 
     def ask(self, question):
@@ -714,7 +729,7 @@ class Tutor(QObject):
             self.fail(ValueError(f"Add a {self.source_name()} API key in Settings or use the offline Mock provider."))
             self.panel.question.setText(question)
             return
-        provider = Mock() if self.provider == "mock" else PROVIDERS[self.provider](self.key)
+        provider = make_provider(self.provider, self.key, self.gemini_model)
         log.info("tutor request_started provider=%s", self.provider)
         self.submitted_at = monotonic()
         self.panel.set_state("Processing")
@@ -792,7 +807,7 @@ class Tutor(QObject):
                 self.fail(exc)
 
         QTimer.singleShot(50 if hidden else 0, lambda: self.worker(
-            lambda: capture.grab(metrics[2]), source_ready, failed))
+            lambda: capture.grab(metrics[2], include_layered=overlay.excluded), source_ready, failed))
 
     def set_ocr_status(self, status, cancel):
         if self.cancel is cancel and not cancel.is_set():
@@ -870,11 +885,13 @@ class Tutor(QObject):
 
     def skip_visual(self, action, reason, notice="Chalk couldn’t show a visual for this explanation."):
         log.warning("visual skipped tool=%s surface=%s reason=%s", action.tool, action.surface, reason)
+        visual_trace("skipped", action, reason=reason)
         self.visual_notice = notice
 
     def blocked_overlay(self, action, reason, notice=None):
-        if action.tool == "write_code":
-            log.info("visual fallback tool=write_code surface=whiteboard reason=%s", reason)
+        if action.tool in ("write_code", "write", "write_math"):
+            log.info("visual fallback tool=%s surface=whiteboard reason=%s", action.tool, reason)
+            visual_trace("whiteboard_fallback", action, reason=reason)
             args = {"id": action.args.get("id"), "text": action.args.get("text"),
                     "bbox": [65, 55, 935, 225]}
             return self.begin_action(replace(action, surface="whiteboard", args=args))
@@ -907,7 +924,7 @@ class Tutor(QObject):
                 action = replace(action, args=args)
             if action.args.get("id") in canvas.preview:
                 raise ValueError("Duplicate drawing identifier in the current segment")
-            if not overlay and action.tool == "connect" and any(
+            if action.tool == "connect" and any(
                     isinstance(action.args.get(key), str) and action.args[key] not in objects
                     for key in ("from_id", "to_id")):
                 return DEFER_DRAWING
@@ -924,6 +941,12 @@ class Tutor(QObject):
                         foreground != (windows.foreground() or self.external)):
                     return self.blocked_overlay(action, "screen_changed",
                                                 "The source screen changed before Chalk could mark it.")
+                refs = obj.ends[::2] or ((obj.id,) if action.tool in ("erase", "transform", "animate") else ())
+                if any(not canvas.visible(objects[key]) or capture.changed(
+                        self.sources[objects[key].capture_id][1],
+                        self.samples.get(canvas, baseline), self.normal_bounds(canvas, objects[key]))
+                       for key in refs):
+                    return self.blocked_overlay(action, "referenced_mark_changed")
                 region = self.normal_bounds(canvas, obj)
                 if capture.changed(baseline, self.samples.get(canvas, baseline), region):
                     return self.blocked_overlay(action, "target_changed",
@@ -932,10 +955,16 @@ class Tutor(QObject):
                     _, text_height = text_layout(obj.label, "code", round(obj.rect[2])-24)
                     if obj.rect[2] < 180 or obj.rect[3] < text_height+20 or not capture.blank_region(baseline, region):
                         return self.blocked_overlay(action, "insufficient_blank_space")
+                if obj.kind in ("text", "math") and not obj.note:
+                    _, text_height = text_layout(obj.label, "handwritten" if obj.handwritten else obj.kind,
+                                                 round(obj.rect[2])-24)
+                    if obj.rect[2] < 48 or obj.rect[3] < text_height+20:
+                        return self.blocked_overlay(action, "text_would_clip")
                 self.sources[obj.capture_id] = (canvas, baseline, foreground)
                 canvas.valid_captures.add(obj.capture_id)
                 canvas.expired_marks.discard((obj.capture_id, obj.id))
-                windows.raise_overlay(int(canvas.winId()))
+                promoted = windows.raise_overlay(int(canvas.winId()))
+                visual_trace("overlay_z_order", action, reason="raised" if promoted else "Win32 promotion failed")
                 self.panel.raise_()
             else:
                 obj = fit_board_text(obj)
@@ -955,6 +984,7 @@ class Tutor(QObject):
                 if action.tool not in ("erase", "animate", "transform") and isinstance(original_id, str):
                     self.board_aliases[original_id] = obj.id
             handle = (canvas, obj, action.tool)
+            visual_trace("render_started", action, rect=obj.rect)
             if action.tool != "erase":
                 canvas.preview[obj.id] = (objects[obj.id], 1.) if action.tool == "transform" else (obj, 0.)
             if not overlay and action.tool != "erase":
@@ -962,15 +992,7 @@ class Tutor(QObject):
             canvas.update()
             return handle
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
-            known = {
-                "Expected a nonempty ordered rectangle": "invalid_rectangle",
-                "Expected a nonempty ordered line": "invalid_line",
-                "Unknown kind of shape or component": "unknown_shape_or_component",
-                "Duplicate drawing identifier in the current segment": "duplicate_id",
-                "Duplicate drawing identifier": "duplicate_id",
-                "Visual location is too uncertain or too broad": "uncertain_target",
-            }
-            label = known.get(str(exc), f"validation_{type(exc).__name__}")
+            label = validation_reason(exc)
             if overlay:
                 return self.blocked_overlay(action, label)
             self.skip_visual(action, label)
@@ -1008,18 +1030,30 @@ class Tutor(QObject):
             elif tool != "animate":
                 canvas.scene.put(obj)
             self.completed.append({"tool": tool, "id": obj.id, "capture_id": obj.capture_id})
+            del self.completed[:-24]
             if tool != "erase":
                 self.drawings_completed += 1
             log.info("visual applied tool=%s surface=%s", tool, "overlay" if canvas.overlay else "whiteboard")
+            visual_trace("committed", rect=obj.rect)
             if canvas is self.board.canvas:
                 self.save_board()
         elif commit:
             self.visual_notice = "The target changed before Chalk could finish drawing."
             log.warning("visual dropped tool=%s reason=target_changed", tool)
+            visual_trace("dropped", reason="Target changed before commit", rect=obj.rect)
+        else:
+            visual_trace("cancelled", rect=obj.rect)
         canvas.update()
 
     def normal_bounds(self, canvas, obj):
-        rect = bounds(obj, canvas.scene.objects)
+        from PySide6.QtGui import QTransform
+
+        objects = canvas.scene.objects | {key: value[0] for key, value in canvas.preview.items()}
+        rect = bounds(obj, objects)
+        if obj.rotation:
+            center = rect.center()
+            rect = QTransform().translate(center.x(), center.y()).rotate(obj.rotation).translate(
+                -center.x(), -center.y()).mapRect(rect)
         points = [rect.topLeft(), rect.bottomRight()]
         if obj.kind == "arrow":
             from PySide6.QtCore import QPointF
@@ -1093,6 +1127,7 @@ class Tutor(QObject):
                     expired = {(key, obj.id) for obj in active
                                if capture.changed(base, sample, self.normal_bounds(overlay, obj))}
                     if expired:
+                        visual_trace("expired", reason="Underlying region changed")
                         overlay.expired_marks.update(expired)
                         overlay.update()
                     if not active or len(expired) == len(active):

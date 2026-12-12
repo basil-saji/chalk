@@ -1,5 +1,8 @@
 from collections import deque
+import re
 from time import monotonic
+
+from .diagnostics import visual_trace
 
 DEFER_DRAWING = object()
 
@@ -24,6 +27,8 @@ class Timeline:
         self.started = None
         self.requested = 0
         self.running = []
+        self.scheduled = []
+        self.delayed = []
         self.deferred = []
         self.active = False
         self.streaming = False
@@ -47,10 +52,12 @@ class Timeline:
                 heard = self.segment.speech  # The full segment was displayed as a caption.
             if heard:
                 self.record(heard, False)
-        for _, handle in self.running:
+        for _, handle, _ in self.running:
             self.finish(handle, False)
         self.pending.clear()
         self.running.clear()
+        self.scheduled.clear()
+        self.delayed.clear()
         self.deferred.clear()
         self.segment = self.playback = self.started = None
         self.active = False
@@ -78,38 +85,69 @@ class Timeline:
             self.caption(self.segment.speech, "")
         if self.started is None:
             ready = self.playback.started.is_set() or self.playback.finished.is_set()
-            if not ready and now-self.requested < .35:
-                return
+            if not ready:
+                if now-self.requested < 2:
+                    return
+                self.playback.cancelled.set()
+                self.playback.error = "Windows SAPI audio startup timed out. Captions are enabled."
+                self.caption(self.segment.speech, self.playback.error)
+                self.reported_error = self.playback.error
             self.started = now
-            actions, self.deferred = [*self.deferred, *self.segment.actions], []
-            # A streamed step may introduce endpoints after it names a connection.
-            actions.sort(key=lambda action: action.tool == "connect")
-            for action in actions:
+            self.scheduled = [(0, action) for action in self.deferred]
+            for action in self.segment.actions:
+                words = re.findall(r"\w+", action.anchor)
+                match = re.search(r"\b" + r"\b[^\w]+\b".join(map(re.escape, words)) + r"\b",
+                                  self.segment.speech, re.IGNORECASE) if words else None
+                if words and not match:
+                    visual_trace("anchor_unmatched", action)
+                self.scheduled.append((match.start() if match else 0, action))
+            self.deferred.clear()
+            self.scheduled.sort(key=lambda entry: (entry[0], entry[1].tool == "connect"))
+        elapsed = now-self.started
+        fallback = bool(self.playback.error)
+        position = self.playback.position
+        if self.playback.finished.is_set() and not fallback:
+            position = len(self.segment.speech)
+        elif fallback or (position is None and self.playback.started.is_set() and elapsed >= .4):
+            # Approximate the currently spoken phrase from caption pacing when SAPI is unavailable.
+            words = list(re.finditer(r"\S+", self.segment.speech))
+            position = words[min(len(words)-1, int(elapsed*3))].start() if words else 0
+            if elapsed >= max(1.2, len(words)/3):
+                position = len(self.segment.speech)
+        while self.scheduled and self.scheduled[0][0] <= (position or 0):
+            _, action = self.scheduled.pop(0)
+            self.delayed.append((now+action.delay_ms/1000, action))
+        due = [entry for entry in self.delayed if entry[0] <= now]
+        self.delayed = [entry for entry in self.delayed if entry[0] > now]
+        for _, action in due:
+            handle = self.begin(action)
+            if handle is DEFER_DRAWING:
+                self.deferred.append(action)
+            elif handle is not None:
+                self.running.append((action, handle, now))
+        if self.deferred and self.running:
+            deferred, self.deferred = self.deferred, []
+            for action in deferred:
                 handle = self.begin(action)
                 if handle is DEFER_DRAWING:
                     self.deferred.append(action)
                 elif handle is not None:
-                    self.running.append((action, handle))
-        elapsed = now-self.started
-        for action, handle in self.running[:]:
-            progress = min(1.0, elapsed*1000/max(1, action.duration))
+                    self.running.append((action, handle, now))
+        for action, handle, activated in self.running[:]:
+            progress = min(1.0, (now-activated)*1000/max(1, action.duration))
             if progress >= 1:
                 if self.finish(handle, True) is not False:
-                    self.running.remove((action, handle))
+                    self.running.remove((action, handle, activated))
             else:
                 self.update(handle, progress)
         if self.playback.finished.is_set() and self.playback.error != self.reported_error:
-            self.caption(self.segment.speech, self.playback.error)
-            self.reported_error = self.playback.error
-        if not self.playback.started.is_set() and not self.playback.finished.is_set() and (
-                now-self.requested >= 4 and not self.playback.cancelled.is_set()):
-            self.playback.cancelled.set()
-            self.playback.error = "Windows SAPI audio startup timed out. Captions are enabled."
             self.caption(self.segment.speech, self.playback.error)
             self.reported_error = self.playback.error
         using_captions = bool(self.playback.error)
         speech_done = (elapsed >= max(1.2, len(self.segment.speech.split())/3)
                        if using_captions else self.playback.finished.is_set())
         if speech_done and not self.running:
+            if self.scheduled or self.delayed:
+                return
             self.record(self.segment.speech, True)
             self.segment = self.playback = self.started = None
